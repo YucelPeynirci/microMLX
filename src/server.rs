@@ -1,0 +1,1139 @@
+//! OpenAI-compatible HTTP/SSE server + dedicated single-engine worker with live
+//! memory pressure relief, expert slot adaptation, SSD prefix caching, and telemetry.
+
+use crate::kv_cache::PrefixCache;
+use crate::memory::{
+    target_expert_slots, MemoryMonitor, MemorySample, PressureLevel, ReliefAction, ReliefLadder,
+    MIN_EXPERT_SLOTS,
+};
+use crate::mlx::{self, Array};
+use crate::qwen4::Qwen4Model;
+use crate::tokenizer::{format_chat_prompt, parse_tool_calls, ChatMessage, Tokenizer, ToolCallMsg};
+
+use axum::extract::State;
+use axum::http::{header, HeaderValue, StatusCode};
+use axum::response::sse::{Event, KeepAlive, Sse};
+use axum::response::{IntoResponse, Response};
+use axum::routing::{get, post};
+use axum::{Json, Router};
+use serde::{Deserialize, Serialize};
+use std::convert::Infallible;
+use std::fs::OpenOptions;
+use std::io::Write;
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::Arc;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use tokio::sync::{mpsc, oneshot};
+use tokio_stream::wrappers::ReceiverStream;
+
+const PREFILL_CHUNK_SIZE: usize = 512;
+const TOOL_CALL_OPEN_TAG: &str = "<tool_call>";
+
+static PRNG_STATE: AtomicU64 = AtomicU64::new(0x9E37_79B9_7F4A_7C15);
+
+/// Incremental filter that suppresses `<tool_call>...` from streamed assistant text
+/// even when `<tool_call>` is split across multiple tokens.
+pub(crate) struct ToolCallStreamFilter {
+    pending: String,
+    suppressed: bool,
+}
+
+impl ToolCallStreamFilter {
+    pub(crate) fn new() -> Self {
+        Self {
+            pending: String::new(),
+            suppressed: false,
+        }
+    }
+
+    pub(crate) fn push(&mut self, piece: &str) -> Option<String> {
+        if self.suppressed {
+            return None;
+        }
+        self.pending.push_str(piece);
+        if let Some(pos) = self.pending.find(TOOL_CALL_OPEN_TAG) {
+            let emit = self.pending[..pos].to_string();
+            self.pending.clear();
+            self.suppressed = true;
+            return if emit.is_empty() { None } else { Some(emit) };
+        }
+        // Hold back any trailing suffix that could be the start of `<tool_call>`.
+        let max_hold = TOOL_CALL_OPEN_TAG.len() - 1;
+        let mut hold = 0usize;
+        for cand in (1..=max_hold.min(self.pending.len())).rev() {
+            if self.pending.is_char_boundary(self.pending.len() - cand)
+                && TOOL_CALL_OPEN_TAG.starts_with(&self.pending[self.pending.len() - cand..])
+            {
+                hold = cand;
+                break;
+            }
+        }
+        let emit_len = self.pending.len() - hold;
+        if emit_len == 0 {
+            return None;
+        }
+        let emit = self.pending[..emit_len].to_string();
+        self.pending.drain(..emit_len);
+        Some(emit)
+    }
+
+    pub(crate) fn finish(&mut self) -> Option<String> {
+        if self.suppressed || self.pending.is_empty() {
+            self.pending.clear();
+            return None;
+        }
+        Some(std::mem::take(&mut self.pending))
+    }
+}
+
+#[derive(Clone)]
+pub struct EngineConfig {
+    pub model_dir: PathBuf,
+    pub model_id: String,
+    pub host: String,
+    pub port: u16,
+    pub ssd_cache_dir: Option<PathBuf>,
+    pub ssd_max_gb: u64,
+    pub pinned_expert_slots: Option<usize>,
+    pub idle_unload_secs: u64,
+}
+
+#[derive(Deserialize)]
+pub struct ChatCompletionRequest {
+    #[serde(default)]
+    pub model: Option<String>,
+    pub messages: Vec<ChatMessage>,
+    #[serde(default)]
+    pub stream: bool,
+    #[serde(default)]
+    pub max_tokens: Option<usize>,
+    #[serde(default)]
+    pub max_completion_tokens: Option<usize>,
+    #[serde(default)]
+    pub temperature: Option<f32>,
+    #[serde(default)]
+    pub top_p: Option<f32>,
+    #[serde(default)]
+    pub tools: Option<Vec<serde_json::Value>>,
+    #[serde(default)]
+    pub reasoning_effort: Option<String>,
+    #[serde(default)]
+    pub enable_thinking: Option<bool>,
+}
+
+#[derive(Serialize)]
+struct TelemetryRecord {
+    recomputed_tokens: usize,
+    prefill_ms: f64,
+    decode_tok_s: f64,
+    completion_tokens: usize,
+    cancelled: bool,
+}
+
+enum StreamItem {
+    Admitted,
+    Delta {
+        content: Option<String>,
+        reasoning: Option<String>,
+    },
+    Done {
+        prompt_tokens: usize,
+        completion_tokens: usize,
+        finish_reason: String,
+        clean_content: String,
+        tool_calls: Vec<ToolCallMsg>,
+    },
+    Overloaded(String),
+    Error(String),
+}
+
+struct WorkerJob {
+    req: ChatCompletionRequest,
+    tx: mpsc::Sender<StreamItem>,
+    cancelled: Arc<AtomicBool>,
+}
+
+struct SharedState {
+    model_id: String,
+    max_context_tokens: usize,
+    mlx_version: String,
+    expert_slots: Arc<AtomicUsize>,
+    job_tx: mpsc::Sender<WorkerJob>,
+}
+
+fn should_enable_thinking(req: &ChatCompletionRequest) -> bool {
+    if let Some(b) = req.enable_thinking {
+        return b;
+    }
+    match req.reasoning_effort.as_deref() {
+        Some("none") | Some("off") | Some("disabled") => false,
+        Some(_) => true,
+        None => true,
+    }
+}
+
+fn next_rand_unit_f32() -> f32 {
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos() as u64)
+        .unwrap_or(1);
+    let prev = PRNG_STATE.fetch_add(0x9E37_79B9_7F4A_7C15, Ordering::Relaxed);
+    let mut x = prev ^ nanos.rotate_left(17);
+    x ^= x >> 12;
+    x ^= x << 25;
+    x ^= x >> 27;
+    let y = x.wrapping_mul(0x2545_F491_4F6C_DD1D);
+    ((y >> 40) as f32) / ((1u32 << 24) as f32)
+}
+
+pub(crate) fn sample_from_logits_slice(vals: &[f32], temperature: f32, top_p: f32, rand_u: f32) -> i32 {
+    if vals.is_empty() {
+        return 0;
+    }
+    if temperature <= 1e-4 {
+        let mut best_i = 0usize;
+        let mut best_v = f32::NEG_INFINITY;
+        for (i, &v) in vals.iter().enumerate() {
+            if v > best_v {
+                best_v = v;
+                best_i = i;
+            }
+        }
+        return best_i as i32;
+    }
+    let inv_t = 1.0 / temperature.max(1e-4);
+    let max_v = vals.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+    let mut probs: Vec<(usize, f32)> = Vec::with_capacity(64);
+    let mut sum = 0.0f32;
+    for (i, &v) in vals.iter().enumerate() {
+        let p = ((v - max_v) * inv_t).exp();
+        if p > 1e-7 {
+            probs.push((i, p));
+            sum += p;
+        }
+    }
+    if probs.is_empty() || sum <= 0.0 {
+        return 0;
+    }
+    let effective_top_p = top_p.clamp(1e-4, 1.0);
+    if effective_top_p < 1.0 {
+        probs.sort_unstable_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
+        let mut cum = 0.0f32;
+        let mut keep = 0usize;
+        for &(_, p) in &probs {
+            cum += p / sum;
+            keep += 1;
+            if cum >= effective_top_p {
+                break;
+            }
+        }
+        probs.truncate(keep.max(1));
+        sum = probs.iter().map(|&(_, p)| p).sum();
+    }
+    let r = rand_u.clamp(0.0, 0.999_999) * sum;
+    let mut acc = 0.0f32;
+    for &(idx, p) in &probs {
+        acc += p;
+        if acc >= r {
+            return idx as i32;
+        }
+    }
+    probs[0].0 as i32
+}
+
+fn sample_token(logits_1d: &Array, temperature: f32, top_p: f32) -> i32 {
+    if temperature <= 1e-4 {
+        return logits_1d.argmax(-1).item_i32();
+    }
+    let vals = logits_1d.to_vec_f32();
+    sample_from_logits_slice(&vals, temperature, top_p, next_rand_unit_f32())
+}
+
+fn flush_telemetry(path: Option<&PathBuf>, rec: &TelemetryRecord) {
+    let Some(p) = path else { return };
+    if let Ok(line) = serde_json::to_string(rec) {
+        if let Ok(mut f) = OpenOptions::new().create(true).append(true).open(p) {
+            let _ = writeln!(f, "{line}");
+            let _ = f.flush();
+        }
+    }
+}
+
+/// Start the inference worker thread and Axum HTTP server.
+pub async fn run_server(cfg: EngineConfig) -> Result<(), Box<dyn std::error::Error>> {
+    let mlx_ver = mlx::version();
+    eprintln!(
+        "microMLX starting: model={} mlx={} port={}",
+        cfg.model_dir.display(),
+        mlx_ver,
+        cfg.port
+    );
+
+    let (ready_tx, ready_rx) = oneshot::channel::<Result<(usize, usize), String>>();
+    let (job_tx, mut job_rx) = mpsc::channel::<WorkerJob>(32);
+    let expert_slots_atomic = Arc::new(AtomicUsize::new(MIN_EXPERT_SLOTS));
+    let expert_slots_worker = Arc::clone(&expert_slots_atomic);
+
+    let worker_cfg = cfg.clone();
+    std::thread::spawn(move || {
+        let initial_slots = worker_cfg
+            .pinned_expert_slots
+            .unwrap_or(MIN_EXPERT_SLOTS);
+        let tokenizer = match Tokenizer::load(&worker_cfg.model_dir) {
+            Ok(t) => t,
+            Err(e) => {
+                let _ = ready_tx.send(Err(format!("tokenizer load failed: {e}")));
+                return;
+            }
+        };
+        let mut model: Option<Qwen4Model> = match Qwen4Model::load(&worker_cfg.model_dir, initial_slots) {
+            Ok(m) => Some(m),
+            Err(e) => {
+                let _ = ready_tx.send(Err(format!("model load failed: {e}")));
+                return;
+            }
+        };
+        let max_ctx = model.as_ref().unwrap().config.max_position_embeddings;
+        expert_slots_worker.store(model.as_ref().unwrap().current_expert_slots(), Ordering::Relaxed);
+        let _ = ready_tx.send(Ok((max_ctx, model.as_ref().unwrap().current_expert_slots())));
+
+        let mut prefix_cache = PrefixCache::new(worker_cfg.ssd_cache_dir.clone(), worker_cfg.ssd_max_gb);
+        let telemetry_path = worker_cfg
+            .ssd_cache_dir
+            .as_ref()
+            .map(|d| d.join("telemetry.jsonl"));
+        let mut monitor = MemoryMonitor::new();
+        let mut last_idle_check = Instant::now();
+        let mut last_activity = Instant::now();
+
+        loop {
+            // Poll for incoming job with 5-second idle timeout for idle pressure relief / unload.
+            let maybe_job = match job_rx.try_recv() {
+                Ok(j) => Some(j),
+                Err(mpsc::error::TryRecvError::Empty) => {
+                    std::thread::sleep(Duration::from_millis(20));
+                    if worker_cfg.idle_unload_secs > 0
+                        && model.is_some()
+                        && last_activity.elapsed() >= Duration::from_secs(worker_cfg.idle_unload_secs)
+                    {
+                        prefix_cache.evict_ram();
+                        model = None;
+                        mlx::clear_cache();
+                        expert_slots_worker.store(0, Ordering::Relaxed);
+                        last_idle_check = Instant::now();
+                    } else if last_idle_check.elapsed() >= Duration::from_secs(5) {
+                        last_idle_check = Instant::now();
+                        let sample = MemorySample::sample_macos();
+                        let level = monitor.evaluate(sample, Instant::now());
+                        if level > PressureLevel::Normal {
+                            mlx::clear_cache();
+                            prefix_cache.evict_ram();
+                            if let Some(m) = model.as_mut() {
+                                if worker_cfg.pinned_expert_slots.is_none()
+                                    && m.current_expert_slots() > MIN_EXPERT_SLOTS
+                                {
+                                    let halved = (m.current_expert_slots() / 2).max(MIN_EXPERT_SLOTS);
+                                    let _ = m.resize_experts(halved);
+                                    expert_slots_worker.store(m.current_expert_slots(), Ordering::Relaxed);
+                                }
+                            }
+                        }
+                    }
+                    None
+                }
+                Err(mpsc::error::TryRecvError::Disconnected) => break,
+            };
+
+            let Some(job) = maybe_job else { continue };
+            if model.is_none() {
+                match Qwen4Model::load(&worker_cfg.model_dir, initial_slots) {
+                    Ok(m) => {
+                        expert_slots_worker.store(m.current_expert_slots(), Ordering::Relaxed);
+                        model = Some(m);
+                    }
+                    Err(e) => {
+                        let _ = job.tx.blocking_send(StreamItem::Error(format!(
+                            "model reload failed: {e}"
+                        )));
+                        continue;
+                    }
+                }
+            }
+            handle_job(
+                model.as_mut().unwrap(),
+                &tokenizer,
+                &mut prefix_cache,
+                &mut monitor,
+                &worker_cfg,
+                telemetry_path.as_ref(),
+                &expert_slots_worker,
+                job,
+            );
+            last_activity = Instant::now();
+            last_idle_check = Instant::now();
+        }
+    });
+
+    let (max_context_tokens, init_slots) = ready_rx
+        .await
+        .map_err(|_| "worker exited during startup")?
+        .map_err(|e| format!("engine init error: {e}"))?;
+
+    eprintln!(
+        "microMLX ready on http://{}:{} (max_context={}, initial_expert_slots={})",
+        cfg.host, cfg.port, max_context_tokens, init_slots
+    );
+
+    let state = Arc::new(SharedState {
+        model_id: cfg.model_id,
+        max_context_tokens,
+        mlx_version: mlx_ver,
+        expert_slots: expert_slots_atomic,
+        job_tx,
+    });
+
+    let app = Router::new()
+        .route("/health", get(health_handler))
+        .route("/v1/models", get(models_handler))
+        .route("/v1/chat/completions", post(chat_completions_handler))
+        .with_state(state);
+
+    let addr = format!("{}:{}", cfg.host, cfg.port);
+    let listener = tokio::net::TcpListener::bind(&addr).await?;
+    axum::serve(listener, app)
+        .with_graceful_shutdown(shutdown_signal())
+        .await?;
+    Ok(())
+}
+
+async fn shutdown_signal() {
+    let ctrl_c = async {
+        let _ = tokio::signal::ctrl_c().await;
+    };
+    #[cfg(unix)]
+    let terminate = async {
+        if let Ok(mut sig) =
+            tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
+        {
+            sig.recv().await;
+        }
+    };
+    #[cfg(not(unix))]
+    let terminate = std::future::pending::<()>();
+    tokio::select! {
+        _ = ctrl_c => {},
+        _ = terminate => {},
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn handle_job(
+    model: &mut Qwen4Model,
+    tokenizer: &Tokenizer,
+    prefix_cache: &mut PrefixCache,
+    monitor: &mut MemoryMonitor,
+    cfg: &EngineConfig,
+    telemetry_path: Option<&PathBuf>,
+    expert_slots_atomic: &AtomicUsize,
+    job: WorkerJob,
+) {
+    let now = Instant::now();
+    let sample = MemorySample::sample_macos();
+    let level = monitor.evaluate(sample, now);
+
+    // Admission check: refuse if Hard pressure persists after releasing non-active resources.
+    if level == PressureLevel::Hard {
+        mlx::clear_cache();
+        prefix_cache.evict_ram();
+        if cfg.pinned_expert_slots.is_none() && model.current_expert_slots() > MIN_EXPERT_SLOTS {
+            let _ = model.resize_experts(MIN_EXPERT_SLOTS);
+            expert_slots_atomic.store(model.current_expert_slots(), Ordering::Relaxed);
+        }
+        let recheck = monitor.evaluate(MemorySample::sample_macos(), Instant::now());
+        if recheck == PressureLevel::Hard {
+            let _ = job.tx.blocking_send(StreamItem::Overloaded(
+                "System memory pressure is critical; retry once memory is available.".into(),
+            ));
+            return;
+        }
+    } else {
+        // Demand-driven expert slot sizing at request start (shrink immediately, grow after cooldown).
+        let target = target_expert_slots(
+            sample,
+            model.current_expert_slots(),
+            model.bytes_per_slot_all_layers(),
+            model.config.num_experts,
+            monitor.growth_allowed(now),
+            cfg.pinned_expert_slots,
+        );
+        if target != model.current_expert_slots() {
+            if model.resize_experts(target).is_ok() {
+                expert_slots_atomic.store(model.current_expert_slots(), Ordering::Relaxed);
+            }
+        }
+    }
+
+    if job.tx.blocking_send(StreamItem::Admitted).is_err() {
+        return;
+    }
+
+    let enable_thinking = should_enable_thinking(&job.req);
+    let prompt_str = format_chat_prompt(
+        &job.req.messages,
+        job.req.tools.as_deref(),
+        enable_thinking,
+    );
+    let prompt_tokens = tokenizer.encode(&prompt_str);
+    let prompt_len = prompt_tokens.len();
+    if prompt_len == 0 {
+        let _ = job
+            .tx
+            .blocking_send(StreamItem::Error("Empty prompt".into()));
+        return;
+    }
+
+    let max_new = job
+        .req
+        .max_completion_tokens
+        .or(job.req.max_tokens)
+        .unwrap_or(4096);
+    let temperature = job.req.temperature.unwrap_or(0.0);
+    let top_p = job.req.top_p.unwrap_or(1.0);
+
+    // Reuse longest matching prefix from RAM/SSD cache.
+    let mut cache = prefix_cache
+        .lookup(&prompt_tokens)
+        .unwrap_or_else(|| model.make_cache());
+    let cached_len = cache.seq_len();
+    let recomputed_tokens = prompt_len.saturating_sub(cached_len);
+
+    // Find the last `<|im_end|>` boundary in the prompt so we can snapshot the
+    // conversation history BEFORE the trailing `<|im_start|>assistant\n<think>...`
+    // suffix (which changes on subsequent turns).
+    let stable_boundary = prompt_tokens
+        .iter()
+        .rposition(|&t| t as u32 == tokenizer.im_end_id)
+        .map(|idx| idx + 1)
+        .filter(|&b| b > cached_len && b < prompt_len);
+
+    let mut ladder = ReliefLadder::new();
+    let prefill_start = Instant::now();
+    let mut last_logits: Option<Array> = None;
+
+    let prefill_segments: Vec<(&[i32], bool, bool)> = if let Some(b) = stable_boundary {
+        vec![
+            (&prompt_tokens[cached_len..b], false, true),
+            (&prompt_tokens[b..], true, false),
+        ]
+    } else {
+        vec![(&prompt_tokens[cached_len..], true, false)]
+    };
+
+    let mut processed = 0usize;
+    let prefill_chunk = if model.current_expert_slots() >= model.config.num_experts {
+        1024
+    } else {
+        PREFILL_CHUNK_SIZE
+    };
+    for (segment, wants_logits, snapshot_after) in prefill_segments {
+        for (chunk_idx, chunk) in segment.chunks(prefill_chunk).enumerate() {
+            if job.cancelled.load(Ordering::Relaxed) {
+                flush_telemetry(
+                    telemetry_path,
+                    &TelemetryRecord {
+                        recomputed_tokens: processed,
+                        prefill_ms: prefill_start.elapsed().as_secs_f64() * 1000.0,
+                        decode_tok_s: 0.0,
+                        completion_tokens: 0,
+                        cancelled: true,
+                    },
+                );
+                return;
+            }
+            let is_last_chunk = (chunk_idx + 1) * prefill_chunk >= segment.len();
+            let compute_logits = wants_logits && is_last_chunk;
+            let logits = match model.forward(chunk, &mut cache, compute_logits) {
+                Ok(l) => l,
+                Err(e) => {
+                    let _ = job
+                        .tx
+                        .blocking_send(StreamItem::Error(format!("prefill error: {e}")));
+                    return;
+                }
+            };
+            processed += chunk.len();
+            cache.eval_all();
+            if compute_logits {
+                logits.eval();
+                last_logits = Some(logits);
+            }
+
+            // Mid-prefill live pressure check.
+            let s = MemorySample::sample_macos();
+            let lvl = monitor.evaluate(s, Instant::now());
+            if apply_relief(
+                &mut ladder,
+                lvl,
+                model,
+                prefix_cache,
+                cfg.pinned_expert_slots.is_some(),
+                expert_slots_atomic,
+            ) {
+                let _ = job.tx.blocking_send(StreamItem::Overloaded(
+                    "Memory pressure remained critical during prefill.".into(),
+                ));
+                return;
+            }
+        }
+        if snapshot_after {
+            prefix_cache.insert(cache.clone());
+        }
+    }
+    if processed >= 1024 {
+        mlx::clear_cache();
+    }
+    let prefill_ms = prefill_start.elapsed().as_secs_f64() * 1000.0;
+
+    // Also save full prompt snapshot when there was no earlier boundary.
+    if stable_boundary.is_none() {
+        prefix_cache.insert(cache.clone());
+    }
+
+    // Decode loop.
+    let mut logits = match last_logits {
+        Some(l) => l,
+        None => {
+            let _ = job
+                .tx
+                .blocking_send(StreamItem::Error("no logits produced".into()));
+            return;
+        }
+    };
+
+    let decode_start = Instant::now();
+    let mut completion_tokens = 0usize;
+    let mut in_think = enable_thinking;
+    let mut utf8_buf: Vec<u8> = Vec::new();
+    let mut full_content = String::new();
+    let mut tool_filter = ToolCallStreamFilter::new();
+    let mut finish_reason = "length".to_string();
+    let mut cancelled = false;
+
+    for _ in 0..max_new {
+        if job.cancelled.load(Ordering::Relaxed) {
+            cancelled = true;
+            break;
+        }
+
+        let logits_1d = logits.reshape(&[model.config.vocab_size as i32]);
+        let next_id = sample_token(&logits_1d, temperature, top_p);
+        if next_id < 0 || tokenizer.is_eos(next_id as u32) {
+            finish_reason = "stop".to_string();
+            break;
+        }
+        completion_tokens += 1;
+
+        let next_u32 = next_id as u32;
+        if next_u32 == tokenizer.think_end_id {
+            in_think = false;
+        } else if next_u32 == tokenizer.think_start_id {
+            in_think = true;
+        } else {
+            utf8_buf.extend_from_slice(&tokenizer.decode_token_bytes(next_u32));
+            if let Ok(text) = std::str::from_utf8(&utf8_buf) {
+                let piece = text.to_string();
+                utf8_buf.clear();
+                if in_think {
+                    if job
+                        .tx
+                        .blocking_send(StreamItem::Delta {
+                            content: None,
+                            reasoning: Some(piece),
+                        })
+                        .is_err()
+                    {
+                        cancelled = true;
+                        break;
+                    }
+                } else {
+                    full_content.push_str(&piece);
+                    if let Some(emit) = tool_filter.push(&piece) {
+                        if job
+                            .tx
+                            .blocking_send(StreamItem::Delta {
+                                content: Some(emit),
+                                reasoning: None,
+                            })
+                            .is_err()
+                        {
+                            cancelled = true;
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+
+        // Throttled in-generation relief check.
+        let s = MemorySample::sample_macos();
+        let lvl = monitor.evaluate(s, Instant::now());
+        if apply_relief(
+            &mut ladder,
+            lvl,
+            model,
+            prefix_cache,
+            cfg.pinned_expert_slots.is_some(),
+            expert_slots_atomic,
+        ) {
+            let _ = job.tx.blocking_send(StreamItem::Overloaded(
+                "Memory pressure remained critical during generation.".into(),
+            ));
+            flush_telemetry(
+                telemetry_path,
+                &TelemetryRecord {
+                    recomputed_tokens,
+                    prefill_ms,
+                    decode_tok_s: 0.0,
+                    completion_tokens,
+                    cancelled: true,
+                },
+            );
+            return;
+        }
+
+        // Next decode step.
+        match model.forward(&[next_id], &mut cache, true) {
+            Ok(l) => {
+                l.eval();
+                logits = l;
+            }
+            Err(e) => {
+                let _ = job
+                    .tx
+                    .blocking_send(StreamItem::Error(format!("decode error: {e}")));
+                return;
+            }
+        }
+    }
+
+    let decode_secs = decode_start.elapsed().as_secs_f64();
+    let decode_tok_s = if completion_tokens > 1 && decode_secs > 0.0 {
+        (completion_tokens - 1) as f64 / decode_secs
+    } else {
+        0.0
+    };
+
+    flush_telemetry(
+        telemetry_path,
+        &TelemetryRecord {
+            recomputed_tokens,
+            prefill_ms,
+            decode_tok_s,
+            completion_tokens,
+            cancelled,
+        },
+    );
+
+    if cancelled {
+        return;
+    }
+
+    if let Some(tail) = tool_filter.finish() {
+        let _ = job.tx.blocking_send(StreamItem::Delta {
+            content: Some(tail),
+            reasoning: None,
+        });
+    }
+
+    let (clean_content, tool_calls) = parse_tool_calls(&full_content);
+    if !tool_calls.is_empty() {
+        finish_reason = "tool_calls".to_string();
+    }
+
+    let _ = job.tx.blocking_send(StreamItem::Done {
+        prompt_tokens: prompt_len,
+        completion_tokens,
+        finish_reason,
+        clean_content,
+        tool_calls,
+    });
+}
+
+/// Returns true if persistent Hard pressure requires aborting the turn with retryable 503.
+fn apply_relief(
+    ladder: &mut ReliefLadder,
+    level: PressureLevel,
+    model: &mut Qwen4Model,
+    prefix_cache: &mut PrefixCache,
+    experts_pinned: bool,
+    expert_slots_atomic: &AtomicUsize,
+) -> bool {
+    match ladder.step(
+        level,
+        model.current_expert_slots(),
+        experts_pinned,
+        Instant::now(),
+    ) {
+        ReliefAction::None => false,
+        ReliefAction::CacheFlush => {
+            mlx::clear_cache();
+            false
+        }
+        ReliefAction::EvictRamPrefixCache => {
+            prefix_cache.evict_ram();
+            mlx::clear_cache();
+            false
+        }
+        ReliefAction::HalveExperts => {
+            let halved = (model.current_expert_slots() / 2).max(MIN_EXPERT_SLOTS);
+            if model.resize_experts(halved).is_ok() {
+                expert_slots_atomic.store(model.current_expert_slots(), Ordering::Relaxed);
+            }
+            false
+        }
+        ReliefAction::AbortOverloaded => true,
+    }
+}
+
+async fn health_handler(State(st): State<Arc<SharedState>>) -> Json<serde_json::Value> {
+    let sample = MemorySample::sample_macos();
+    Json(serde_json::json!({
+        "status": "ok",
+        "engine": "microMLX",
+        "mlx_version": st.mlx_version,
+        "model": st.model_id,
+        "max_context_tokens": st.max_context_tokens,
+        "expert_slots": st.expert_slots.load(Ordering::Relaxed),
+        "gpu_active_bytes": mlx::get_active_memory(),
+        "gpu_cache_bytes": mlx::get_cache_memory(),
+        "footprint_bytes": sample.footprint_bytes,
+        "phys_footprint_bytes": sample.footprint_bytes,
+        "available_bytes": sample.available_bytes,
+        "kernel_pressure": sample.kernel_pressure,
+    }))
+}
+
+async fn models_handler(State(st): State<Arc<SharedState>>) -> Json<serde_json::Value> {
+    Json(serde_json::json!({
+        "object": "list",
+        "data": [{
+            "id": st.model_id,
+            "object": "model",
+            "owned_by": "microMLX"
+        }]
+    }))
+}
+
+fn overloaded_response(msg: String) -> Response {
+    let mut resp = (
+        StatusCode::SERVICE_UNAVAILABLE,
+        Json(serde_json::json!({"error": {"message": msg, "type": "memory_pressure"}})),
+    )
+        .into_response();
+    resp.headers_mut()
+        .insert(header::RETRY_AFTER, HeaderValue::from_static("5"));
+    resp
+}
+
+async fn chat_completions_handler(
+    State(st): State<Arc<SharedState>>,
+    Json(req): Json<ChatCompletionRequest>,
+) -> Response {
+    let stream_mode = req.stream;
+    let model_id = req.model.clone().unwrap_or_else(|| st.model_id.clone());
+    let (tx, mut rx) = mpsc::channel::<StreamItem>(64);
+    let cancelled = Arc::new(AtomicBool::new(false));
+    let job = WorkerJob {
+        req,
+        tx,
+        cancelled: Arc::clone(&cancelled),
+    };
+
+    if st.job_tx.send(job).await.is_err() {
+        return overloaded_response("engine unavailable".into());
+    }
+
+    let created = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let id = format!("chatcmpl-mmlx-{created}");
+
+    if !stream_mode {
+        let mut reasoning = String::new();
+        while let Some(item) = rx.recv().await {
+            match item {
+                StreamItem::Admitted => {}
+                StreamItem::Delta { reasoning: r, .. } => {
+                    if let Some(s) = r {
+                        reasoning.push_str(&s);
+                    }
+                }
+                StreamItem::Done {
+                    prompt_tokens,
+                    completion_tokens,
+                    finish_reason,
+                    clean_content,
+                    tool_calls,
+                } => {
+                    let mut msg = serde_json::json!({
+                        "role": "assistant",
+                        "content": if clean_content.is_empty() && !tool_calls.is_empty() {
+                            serde_json::Value::Null
+                        } else {
+                            serde_json::Value::String(clean_content)
+                        }
+                    });
+                    if !reasoning.is_empty() {
+                        msg["reasoning_content"] = serde_json::Value::String(reasoning);
+                    }
+                    if !tool_calls.is_empty() {
+                        msg["tool_calls"] = serde_json::to_value(&tool_calls).unwrap_or_default();
+                    }
+                    return Json(serde_json::json!({
+                        "id": id,
+                        "object": "chat.completion",
+                        "created": created,
+                        "model": model_id,
+                        "choices": [{
+                            "index": 0,
+                            "message": msg,
+                            "finish_reason": finish_reason
+                        }],
+                        "usage": {
+                            "prompt_tokens": prompt_tokens,
+                            "completion_tokens": completion_tokens,
+                            "total_tokens": prompt_tokens + completion_tokens
+                        }
+                    }))
+                    .into_response();
+                }
+                StreamItem::Overloaded(msg) => return overloaded_response(msg),
+                StreamItem::Error(msg) => {
+                    return (
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        Json(serde_json::json!({"error": {"message": msg}})),
+                    )
+                        .into_response();
+                }
+            }
+        }
+        return (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(serde_json::json!({"error": {"message": "generation ended unexpectedly"}})),
+        )
+            .into_response();
+    }
+
+    // Wait for admission decision before committing 200 OK SSE headers so Hard pressure
+    // returns a proper HTTP 503 with Retry-After even for streaming requests.
+    match rx.recv().await {
+        Some(StreamItem::Admitted) => {}
+        Some(StreamItem::Overloaded(msg)) => return overloaded_response(msg),
+        Some(StreamItem::Error(msg)) => {
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(serde_json::json!({"error": {"message": msg}})),
+            )
+                .into_response();
+        }
+        _ => {
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(serde_json::json!({"error": {"message": "engine closed before admission"}})),
+            )
+                .into_response();
+        }
+    }
+
+    // Streaming SSE response. Dropping the stream sets `cancelled` immediately (even during prefill).
+    struct CancelOnDrop(Arc<AtomicBool>);
+    impl Drop for CancelOnDrop {
+        fn drop(&mut self) {
+            self.0.store(true, Ordering::Relaxed);
+        }
+    }
+
+    let (sse_tx, sse_rx) = mpsc::channel::<Result<Event, Infallible>>(64);
+    tokio::spawn(async move {
+        let _guard = CancelOnDrop(cancelled);
+        loop {
+            let item = tokio::select! {
+                _ = sse_tx.closed() => break,
+                maybe = rx.recv() => match maybe {
+                    Some(i) => i,
+                    None => break,
+                }
+            };
+            match item {
+                StreamItem::Admitted => {}
+                StreamItem::Delta { content, reasoning } => {
+                    let mut delta = serde_json::Map::new();
+                    if let Some(c) = content {
+                        delta.insert("content".into(), serde_json::Value::String(c));
+                    }
+                    if let Some(r) = reasoning {
+                        delta.insert("reasoning_content".into(), serde_json::Value::String(r));
+                    }
+                    let chunk = serde_json::json!({
+                        "id": id,
+                        "object": "chat.completion.chunk",
+                        "created": created,
+                        "model": model_id,
+                        "choices": [{
+                            "index": 0,
+                            "delta": delta,
+                            "finish_reason": serde_json::Value::Null
+                        }]
+                    });
+                    if sse_tx
+                        .send(Ok(Event::default().data(chunk.to_string())))
+                        .await
+                        .is_err()
+                    {
+                        break;
+                    }
+                }
+                StreamItem::Done {
+                    prompt_tokens,
+                    completion_tokens,
+                    finish_reason,
+                    tool_calls,
+                    ..
+                } => {
+                    if !tool_calls.is_empty() {
+                        let tc_deltas: Vec<serde_json::Value> = tool_calls
+                            .iter()
+                            .enumerate()
+                            .map(|(i, tc)| {
+                                serde_json::json!({
+                                    "index": i,
+                                    "id": tc.id,
+                                    "type": "function",
+                                    "function": {
+                                        "name": tc.function.name,
+                                        "arguments": tc.function.arguments
+                                    }
+                                })
+                            })
+                            .collect();
+                        let tc_chunk = serde_json::json!({
+                            "id": id,
+                            "object": "chat.completion.chunk",
+                            "created": created,
+                            "model": model_id,
+                            "choices": [{
+                                "index": 0,
+                                "delta": { "tool_calls": tc_deltas },
+                                "finish_reason": serde_json::Value::Null
+                            }]
+                        });
+                        let _ = sse_tx
+                            .send(Ok(Event::default().data(tc_chunk.to_string())))
+                            .await;
+                    }
+
+                    let final_chunk = serde_json::json!({
+                        "id": id,
+                        "object": "chat.completion.chunk",
+                        "created": created,
+                        "model": model_id,
+                        "choices": [{
+                            "index": 0,
+                            "delta": {},
+                            "finish_reason": finish_reason
+                        }],
+                        "usage": {
+                            "prompt_tokens": prompt_tokens,
+                            "completion_tokens": completion_tokens,
+                            "total_tokens": prompt_tokens + completion_tokens
+                        }
+                    });
+                    let _ = sse_tx
+                        .send(Ok(Event::default().data(final_chunk.to_string())))
+                        .await;
+                    let _ = sse_tx.send(Ok(Event::default().data("[DONE]"))).await;
+                    break;
+                }
+                StreamItem::Overloaded(msg) | StreamItem::Error(msg) => {
+                    let err_chunk = serde_json::json!({"error": {"message": msg}});
+                    let _ = sse_tx
+                        .send(Ok(Event::default().data(err_chunk.to_string())))
+                        .await;
+                    break;
+                }
+            }
+        }
+    });
+
+    Sse::new(ReceiverStream::new(sse_rx))
+        .keep_alive(KeepAlive::new().interval(Duration::from_secs(15)))
+        .into_response()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn tool_call_stream_filter_handles_split_tag_and_false_alarms() {
+        let mut f = ToolCallStreamFilter::new();
+        let mut emitted = String::new();
+        for piece in ["Merhaba ", "<to", "ol_info>", " devam ", "<", "tool", "_call", ">", "{\"name\":\"x\"}"] {
+            if let Some(s) = f.push(piece) {
+                emitted.push_str(&s);
+            }
+        }
+        if let Some(tail) = f.finish() {
+            emitted.push_str(&tail);
+        }
+        assert_eq!(emitted, "Merhaba <tool_info> devam ");
+    }
+
+    #[test]
+    fn tool_call_stream_filter_flushes_trailing_partial_on_finish() {
+        let mut f = ToolCallStreamFilter::new();
+        let mut emitted = String::new();
+        for piece in ["2 < 3 and ", "<to"] {
+            if let Some(s) = f.push(piece) {
+                emitted.push_str(&s);
+            }
+        }
+        if let Some(tail) = f.finish() {
+            emitted.push_str(&tail);
+        }
+        assert_eq!(emitted, "2 < 3 and <to");
+    }
+
+    #[test]
+    fn sample_logits_respects_greedy_and_top_p() {
+        let logits = [0.1f32, 5.0, 4.9, -10.0];
+        assert_eq!(sample_from_logits_slice(&logits, 0.0, 1.0, 0.5), 1);
+        // With very tight top_p, only top token (index 1) stays in nucleus.
+        assert_eq!(sample_from_logits_slice(&logits, 1.0, 0.1, 0.99), 1);
+        // With top_p = 0.95, both index 1 and 2 can be sampled depending on rand_u.
+        assert_eq!(sample_from_logits_slice(&logits, 1.0, 0.95, 0.01), 1);
+        assert_eq!(sample_from_logits_slice(&logits, 1.0, 0.95, 0.90), 2);
+    }
+
+    #[test]
+    fn thinking_toggle_precedence() {
+        let base = ChatCompletionRequest {
+            model: None,
+            messages: vec![],
+            stream: false,
+            max_tokens: None,
+            max_completion_tokens: None,
+            temperature: None,
+            top_p: None,
+            tools: None,
+            reasoning_effort: Some("off".into()),
+            enable_thinking: None,
+        };
+        assert!(!should_enable_thinking(&base));
+        let mut forced = base;
+        forced.enable_thinking = Some(true);
+        assert!(should_enable_thinking(&forced));
+    }
+}

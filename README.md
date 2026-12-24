@@ -1,0 +1,54 @@
+# microMLX
+
+A minimal, standalone Rust inference engine built directly on top of [Apple MLX](https://github.com/ml-explore/mlx) (`libmlx.dylib`) for Apple Silicon Macs — no Python, Homebrew, or external runtime dependencies.
+
+Originally built for [Mocal](https://github.com/YucelPeynirci/Mocal).
+
+## Features
+
+- **Direct MLX C++ FFI (`csrc/mlx_bridge.{h,cpp}`, `src/mlx.rs`):** Thin C ABI wrapping `mlx::core::array`, `quantized_matmul`, `gather_qmm`, `dequantize`, `conv1d`, `fast::rms_norm`, `fast::rope`, `fast::scaled_dot_product_attention`, `fast::gated_delta_update`, in-place unified-memory slot writes, and Metal cache management.
+- **`qwen4_moe` Architecture (`src/qwen4.rs`):**
+  - 4-stream HyperConnections (`hc_norm`, `h_pre`/`h_post`/`h_res`)
+  - Zero-RAM `mmap` / `pread` Per-Layer Embeddings (PLE) n-gram hash table lookups across sharded quantized SafeTensors + causal dilated `conv1d` + sigmoid-gated projection
+  - Hybrid layers: GatedDeltaNet linear attention and FullAttention with Query-Shared Attention (QSA) + partial RoPE
+  - Routed SwitchMLP + shared expert
+- **Bounded MoE Expert Offload (`src/experts.rs`):** Per-layer LRFU slot pool (`32..256` slots) with GPU-side sorted `gather_qmm` prefill and in-place unified-memory slot updates directly from read-only SafeTensors shards.
+- **Live Memory & Pressure Adaptation (`src/memory.rs`):** Samples live macOS available headroom (`host_statistics64`), kernel VM pressure (`kern.memorystatus_vm_pressure_level`), and swap usage (`vm.swapusage`) with admission checks, an in-generation relief ladder, idle cache trimming, and hysteresis-gated expert growth.
+- **RAM + Bounded SSD Prefix Cache (`src/kv_cache.rs`):** Snapshots attention KV, GatedDeltaNet recurrent, and PLE states at chat turn boundaries in RAM and on disk with LRU eviction (`--ssd-cache-dir`, `--ssd-max-gb`).
+- **OpenAI-Compatible Server (`src/server.rs`):** Serves `/v1/chat/completions` (streaming SSE & non-streaming, `usage`, `reasoning_content`, JSON & XML `tool_calls`), `/v1/models`, `/health`, idle model unloading (`--idle-unload-secs`), and per-turn `telemetry.jsonl`.
+
+## Requirements
+
+- Apple Silicon Mac (`arm64`, macOS 14.0+)
+- Rust toolchain (`cargo`) and a C++17 compiler (Xcode Command Line Tools)
+- Built MLX C++ installation (`include/mlx/...`, `lib/libmlx.dylib`, `lib/mlx.metallib`)
+
+## Build & Test
+
+Point `MLX_DIR` to your MLX install prefix (containing `include/` and `lib/`):
+
+```sh
+MLX_DIR=/path/to/mlx-install MACOSX_DEPLOYMENT_TARGET=14.0 \
+  cargo build --release --locked
+
+MLX_DIR=/path/to/mlx-install MACOSX_DEPLOYMENT_TARGET=14.0 \
+  cargo test --release --locked
+```
+
+## Usage
+
+```sh
+DYLD_LIBRARY_PATH=/path/to/mlx-install/lib \
+  ./target/release/micromlx \
+    --model /path/to/qwen4-model \
+    --host 127.0.0.1 \
+    --port 8080 \
+    --ssd-cache-dir /path/to/cache \
+    --ssd-max-gb 8
+```
+
+Run `./target/release/micromlx --help` for all options (including `--expert-slots`, `--max-context`, `--idle-unload-secs`, and `--telemetry-path`).
+
+## License
+
+MIT License — see [LICENSE](LICENSE).

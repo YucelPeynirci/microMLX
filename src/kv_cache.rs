@@ -1,0 +1,485 @@
+//! Per-layer KV / GatedDeltaNet / PLE state cache + RAM & bounded SSD prefix cache.
+
+use crate::mlx::{Array, Dtype};
+use std::collections::VecDeque;
+use std::fs::{self, File};
+use std::io::{self, Read, Write};
+use std::path::{Path, PathBuf};
+
+/// Full-attention KV cache for one layer (plus QSA indexer keys/block_keys).
+#[derive(Clone)]
+pub struct AttentionCache {
+    pub keys: Option<Array>,
+    pub values: Option<Array>,
+    pub idx_keys: Option<Array>,
+    pub idx_values: Option<Array>,
+    pub offset: i32,
+}
+
+impl AttentionCache {
+    pub fn new() -> Self {
+        Self {
+            keys: None,
+            values: None,
+            idx_keys: None,
+            idx_values: None,
+            offset: 0,
+        }
+    }
+
+    /// Append `k, v: [B, H_kv, S, D]` and return the full `(keys, values)`.
+    pub fn update_kv(&mut self, k: &Array, v: &Array) -> (Array, Array) {
+        let s = k.dim(2);
+        let (all_k, all_v) = match (&self.keys, &self.values) {
+            (Some(pk), Some(pv)) => (
+                Array::concatenate(&[pk, k], 2),
+                Array::concatenate(&[pv, v], 2),
+            ),
+            _ => (k.clone(), v.clone()),
+        };
+        self.offset += s;
+        self.keys = Some(all_k.clone());
+        self.values = Some(all_v.clone());
+        (all_k, all_v)
+    }
+}
+
+/// Linear-attention (GatedDeltaNet) + optional PLE state for one layer.
+#[derive(Clone)]
+pub struct LinearCache {
+    pub conv_state: Option<Array>,
+    pub ssm_state: Option<Array>,
+    pub ple_conv_state: Option<Array>,
+    pub ple_ngram_prev: Option<Array>,
+}
+
+impl LinearCache {
+    pub fn new() -> Self {
+        Self {
+            conv_state: None,
+            ssm_state: None,
+            ple_conv_state: None,
+            ple_ngram_prev: None,
+        }
+    }
+}
+
+#[derive(Clone)]
+pub enum LayerCache {
+    Full(AttentionCache),
+    Linear(LinearCache),
+}
+
+/// Full model inference state across all layers for one conversation sequence.
+#[derive(Clone)]
+pub struct ModelCache {
+    pub layers: Vec<LayerCache>,
+    pub tokens: Vec<i32>,
+}
+
+impl ModelCache {
+    pub fn new(layer_is_full: &[bool]) -> Self {
+        let layers = layer_is_full
+            .iter()
+            .map(|&is_full| {
+                if is_full {
+                    LayerCache::Full(AttentionCache::new())
+                } else {
+                    LayerCache::Linear(LinearCache::new())
+                }
+            })
+            .collect();
+        Self {
+            layers,
+            tokens: Vec::new(),
+        }
+    }
+
+    pub fn seq_len(&self) -> usize {
+        self.tokens.len()
+    }
+
+    pub fn eval_all(&self) {
+        let mut refs: Vec<&Array> = Vec::new();
+        for l in &self.layers {
+            match l {
+                LayerCache::Full(c) => {
+                    if let Some(a) = &c.keys { refs.push(a); }
+                    if let Some(a) = &c.values { refs.push(a); }
+                    if let Some(a) = &c.idx_keys { refs.push(a); }
+                    if let Some(a) = &c.idx_values { refs.push(a); }
+                }
+                LayerCache::Linear(c) => {
+                    if let Some(a) = &c.conv_state { refs.push(a); }
+                    if let Some(a) = &c.ssm_state { refs.push(a); }
+                    if let Some(a) = &c.ple_conv_state { refs.push(a); }
+                    if let Some(a) = &c.ple_ngram_prev { refs.push(a); }
+                }
+            }
+        }
+        if !refs.is_empty() {
+            Array::eval_many(&refs);
+        }
+    }
+}
+
+/// RAM + bounded SSD prefix cache (stores reusable prompt-prefix snapshots under `chunks/`).
+pub struct PrefixCache {
+    ram: VecDeque<ModelCache>,
+    max_ram_entries: usize,
+    ssd_dir: Option<PathBuf>,
+    ssd_max_bytes: u64,
+}
+
+impl PrefixCache {
+    pub fn new(ssd_cache_dir: Option<PathBuf>, ssd_max_gb: u64) -> Self {
+        let ssd_dir = ssd_cache_dir.map(|d| d.join("chunks"));
+        if let Some(ref dir) = ssd_dir {
+            let _ = fs::create_dir_all(dir);
+        }
+        Self {
+            ram: VecDeque::new(),
+            max_ram_entries: 2,
+            ssd_dir,
+            ssd_max_bytes: ssd_max_gb.saturating_mul(1024 * 1024 * 1024),
+        }
+    }
+
+    /// Clear in-memory prefix snapshots (called by the relief ladder under memory pressure).
+    pub fn evict_ram(&mut self) {
+        self.ram.clear();
+    }
+
+    /// Find an exact prefix match in RAM (or on SSD) where `cached.tokens` is a strict prefix
+    /// of `prompt_tokens` (leaving at least 1 token to process for logits).
+    pub fn lookup(&mut self, prompt_tokens: &[i32]) -> Option<ModelCache> {
+        if prompt_tokens.len() < 2 {
+            return None;
+        }
+        // Check RAM first (longest matching prefix).
+        let mut best_idx: Option<usize> = None;
+        let mut best_len = 0usize;
+        for (i, entry) in self.ram.iter().enumerate() {
+            let n = entry.tokens.len();
+            if n > best_len && n < prompt_tokens.len() && prompt_tokens[..n] == entry.tokens[..] {
+                best_len = n;
+                best_idx = Some(i);
+            }
+        }
+        if let Some(i) = best_idx {
+            let hit = self.ram[i].clone();
+            return Some(hit);
+        }
+
+        // Check SSD cache for exact prefix boundary hashes.
+        if let Some(ref dir) = self.ssd_dir {
+            if self.ssd_max_bytes > 0 {
+                if let Some(hit) = load_best_ssd_prefix(dir, prompt_tokens) {
+                    return Some(hit);
+                }
+            }
+        }
+        None
+    }
+
+    /// Store a prefix snapshot in RAM (and optionally SSD if `ssd_max_bytes > 0`).
+    pub fn insert(&mut self, cache: ModelCache) {
+        if cache.tokens.is_empty() {
+            return;
+        }
+        // Deduplicate by token prefix.
+        self.ram.retain(|e| e.tokens != cache.tokens);
+        if let Some(ref dir) = self.ssd_dir {
+            if self.ssd_max_bytes > 0 && cache.tokens.len() >= 32 {
+                let _ = save_ssd_prefix(dir, &cache, self.ssd_max_bytes);
+            }
+        }
+        self.ram.push_front(cache);
+        while self.ram.len() > self.max_ram_entries {
+            self.ram.pop_back();
+        }
+    }
+}
+
+fn fnv1a_tokens(tokens: &[i32]) -> u64 {
+    let mut h: u64 = 0xcbf29ce484222325;
+    for &t in tokens {
+        for b in t.to_le_bytes() {
+            h ^= b as u64;
+            h = h.wrapping_mul(0x100000001b3);
+        }
+    }
+    h
+}
+
+fn write_opt_arr(w: &mut impl Write, arr: Option<&Array>) -> io::Result<()> {
+    match arr {
+        None => w.write_all(&[0u8]),
+        Some(a) => {
+            w.write_all(&[1u8])?;
+            let shape = a.shape();
+            w.write_all(&[a.dtype() as u8, shape.len() as u8])?;
+            for d in shape {
+                w.write_all(&d.to_le_bytes())?;
+            }
+            let bytes = a.to_bytes();
+            w.write_all(&(bytes.len() as u64).to_le_bytes())?;
+            w.write_all(&bytes)
+        }
+    }
+}
+
+fn read_opt_arr(r: &mut impl Read) -> io::Result<Option<Array>> {
+    let mut tag = [0u8; 1];
+    r.read_exact(&mut tag)?;
+    if tag[0] == 0 {
+        return Ok(None);
+    }
+    let mut meta = [0u8; 2];
+    r.read_exact(&mut meta)?;
+    let dtype = Dtype::from_i32(meta[0] as i32);
+    let ndim = meta[1] as usize;
+    let mut shape = Vec::with_capacity(ndim);
+    for _ in 0..ndim {
+        let mut d = [0u8; 4];
+        r.read_exact(&mut d)?;
+        shape.push(i32::from_le_bytes(d));
+    }
+    let mut nbuf = [0u8; 8];
+    r.read_exact(&mut nbuf)?;
+    let nbytes = u64::from_le_bytes(nbuf) as usize;
+    let mut data = vec![0u8; nbytes];
+    r.read_exact(&mut data)?;
+    Ok(Some(Array::from_bytes(&data, &shape, dtype)))
+}
+
+const SSD_MAGIC: &[u8; 8] = b"MMLXKV01";
+
+fn save_ssd_prefix(dir: &Path, cache: &ModelCache, max_bytes: u64) -> io::Result<()> {
+    let hash = fnv1a_tokens(&cache.tokens);
+    let path = dir.join(format!("{:016x}_{}.kv", hash, cache.tokens.len()));
+    let tmp = dir.join(format!("{:016x}_{}.tmp", hash, cache.tokens.len()));
+    let mut f = io::BufWriter::new(File::create(&tmp)?);
+    f.write_all(SSD_MAGIC)?;
+    f.write_all(&(cache.tokens.len() as u64).to_le_bytes())?;
+    for &t in &cache.tokens {
+        f.write_all(&t.to_le_bytes())?;
+    }
+    f.write_all(&(cache.layers.len() as u32).to_le_bytes())?;
+    for l in &cache.layers {
+        match l {
+            LayerCache::Full(c) => {
+                f.write_all(&[1u8])?;
+                f.write_all(&c.offset.to_le_bytes())?;
+                write_opt_arr(&mut f, c.keys.as_ref())?;
+                write_opt_arr(&mut f, c.values.as_ref())?;
+                write_opt_arr(&mut f, c.idx_keys.as_ref())?;
+                write_opt_arr(&mut f, c.idx_values.as_ref())?;
+            }
+            LayerCache::Linear(c) => {
+                f.write_all(&[2u8])?;
+                write_opt_arr(&mut f, c.conv_state.as_ref())?;
+                write_opt_arr(&mut f, c.ssm_state.as_ref())?;
+                write_opt_arr(&mut f, c.ple_conv_state.as_ref())?;
+                write_opt_arr(&mut f, c.ple_ngram_prev.as_ref())?;
+            }
+        }
+    }
+    f.flush()?;
+    drop(f);
+    fs::rename(&tmp, &path)?;
+    enforce_ssd_limit(dir, max_bytes);
+    Ok(())
+}
+
+fn load_best_ssd_prefix(dir: &Path, prompt_tokens: &[i32]) -> Option<ModelCache> {
+    let entries = fs::read_dir(dir).ok()?;
+    let mut candidates: Vec<(usize, PathBuf)> = Vec::new();
+    for e in entries.flatten() {
+        let name = e.file_name().to_string_lossy().into_owned();
+        if !name.ends_with(".kv") {
+            continue;
+        }
+        let stem = name.trim_end_matches(".kv");
+        let mut parts = stem.split('_');
+        let (Some(hex_h), Some(len_s)) = (parts.next(), parts.next()) else {
+            continue;
+        };
+        let (Ok(file_hash), Ok(len)) = (u64::from_str_radix(hex_h, 16), len_s.parse::<usize>()) else {
+            continue;
+        };
+        if len > 0 && len < prompt_tokens.len() && fnv1a_tokens(&prompt_tokens[..len]) == file_hash {
+            candidates.push((len, e.path()));
+        }
+    }
+    candidates.sort_by(|a, b| b.0.cmp(&a.0));
+    for (_, path) in candidates {
+        if let Ok(cache) = read_ssd_file(&path, prompt_tokens) {
+            return Some(cache);
+        }
+    }
+    None
+}
+
+fn read_ssd_file(path: &Path, prompt_tokens: &[i32]) -> io::Result<ModelCache> {
+    let mut f = io::BufReader::new(File::open(path)?);
+    let mut magic = [0u8; 8];
+    f.read_exact(&mut magic)?;
+    if &magic != SSD_MAGIC {
+        return Err(io::Error::new(io::ErrorKind::InvalidData, "bad magic"));
+    }
+    let mut tlen_b = [0u8; 8];
+    f.read_exact(&mut tlen_b)?;
+    let tlen = u64::from_le_bytes(tlen_b) as usize;
+    if tlen >= prompt_tokens.len() {
+        return Err(io::Error::new(io::ErrorKind::InvalidData, "prefix too long"));
+    }
+    let mut tokens = Vec::with_capacity(tlen);
+    for _ in 0..tlen {
+        let mut tb = [0u8; 4];
+        f.read_exact(&mut tb)?;
+        tokens.push(i32::from_le_bytes(tb));
+    }
+    if prompt_tokens[..tlen] != tokens[..] {
+        return Err(io::Error::new(io::ErrorKind::InvalidData, "hash collision"));
+    }
+    let mut nlayers_b = [0u8; 4];
+    f.read_exact(&mut nlayers_b)?;
+    let nlayers = u32::from_le_bytes(nlayers_b) as usize;
+    let mut layers = Vec::with_capacity(nlayers);
+    for _ in 0..nlayers {
+        let mut kind = [0u8; 1];
+        f.read_exact(&mut kind)?;
+        if kind[0] == 1 {
+            let mut off_b = [0u8; 4];
+            f.read_exact(&mut off_b)?;
+            let offset = i32::from_le_bytes(off_b);
+            let keys = read_opt_arr(&mut f)?;
+            let values = read_opt_arr(&mut f)?;
+            let idx_keys = read_opt_arr(&mut f)?;
+            let idx_values = read_opt_arr(&mut f)?;
+            layers.push(LayerCache::Full(AttentionCache {
+                keys,
+                values,
+                idx_keys,
+                idx_values,
+                offset,
+            }));
+        } else {
+            let conv_state = read_opt_arr(&mut f)?;
+            let ssm_state = read_opt_arr(&mut f)?;
+            let ple_conv_state = read_opt_arr(&mut f)?;
+            let ple_ngram_prev = read_opt_arr(&mut f)?;
+            layers.push(LayerCache::Linear(LinearCache {
+                conv_state,
+                ssm_state,
+                ple_conv_state,
+                ple_ngram_prev,
+            }));
+        }
+    }
+    Ok(ModelCache { layers, tokens })
+}
+
+fn enforce_ssd_limit(dir: &Path, max_bytes: u64) {
+    let Ok(entries) = fs::read_dir(dir) else { return };
+    let mut files: Vec<(std::time::SystemTime, u64, PathBuf)> = Vec::new();
+    let mut total: u64 = 0;
+    for e in entries.flatten() {
+        let Ok(meta) = e.metadata() else { continue };
+        if !meta.is_file() {
+            continue;
+        }
+        let len = meta.len();
+        let mtime = meta.modified().unwrap_or(std::time::SystemTime::UNIX_EPOCH);
+        total += len;
+        files.push((mtime, len, e.path()));
+    }
+    if total <= max_bytes {
+        return;
+    }
+    files.sort_by_key(|(t, _, _)| *t);
+    for (_, len, path) in files {
+        if total <= max_bytes {
+            break;
+        }
+        if fs::remove_file(path).is_ok() {
+            total = total.saturating_sub(len);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn make_dummy_cache(tokens: Vec<i32>) -> ModelCache {
+        let mut mc = ModelCache::new(&[false, true]);
+        if let LayerCache::Linear(ref mut lc) = mc.layers[0] {
+            lc.conv_state = Some(Array::from_i32_slice(&[1, 2, 3, 4], &[1, 2, 2]));
+            lc.ssm_state = Some(Array::ones(&[1, 2, 2], Dtype::F32));
+        }
+        if let LayerCache::Full(ref mut fc) = mc.layers[1] {
+            let k = Array::ones(&[1, 1, tokens.len() as i32, 4], Dtype::F32);
+            let v = Array::zeros(&[1, 1, tokens.len() as i32, 4], Dtype::F32);
+            fc.update_kv(&k, &v);
+        }
+        mc.tokens = tokens;
+        mc
+    }
+
+    #[test]
+    fn ram_and_ssd_prefix_cache_roundtrip_and_corruption_resilience() {
+        let dir = std::env::temp_dir().join(format!("mmlx_kv_test_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let mut pc = PrefixCache::new(Some(dir.clone()), 1);
+
+        let prefix: Vec<i32> = (1..=40).collect();
+        pc.insert(make_dummy_cache(prefix.clone()));
+
+        let mut query = prefix.clone();
+        query.extend_from_slice(&[99, 100]);
+
+        // RAM hit
+        let hit_ram = pc.lookup(&query).expect("RAM prefix hit");
+        assert_eq!(hit_ram.seq_len(), 40);
+
+        // Exact-length query must NOT match (need >= 1 token left for logits)
+        assert!(pc.lookup(&prefix).is_none());
+
+        // Evict RAM -> must still hit via SSD chunks/*.kv
+        pc.evict_ram();
+        let hit_ssd = pc.lookup(&query).expect("SSD prefix hit");
+        assert_eq!(hit_ssd.seq_len(), 40);
+        if let LayerCache::Full(ref fc) = hit_ssd.layers[1] {
+            assert_eq!(fc.offset, 40);
+            assert!(fc.keys.is_some());
+        } else {
+            panic!("expected full attention layer");
+        }
+
+        // Corrupt the .kv file -> lookup must fail gracefully without panicking
+        for e in fs::read_dir(dir.join("chunks")).unwrap().flatten() {
+            fs::write(e.path(), b"CORRUPT").unwrap();
+        }
+        assert!(pc.lookup(&query).is_none());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn ssd_limit_evicts_oldest_files() {
+        let dir = std::env::temp_dir().join(format!("mmlx_kv_evict_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let p1 = dir.join("a.kv");
+        let p2 = dir.join("b.kv");
+        fs::write(&p1, vec![1u8; 200]).unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        fs::write(&p2, vec![2u8; 200]).unwrap();
+        enforce_ssd_limit(&dir, 250);
+        assert!(!p1.exists());
+        assert!(p2.exists());
+        let _ = fs::remove_dir_all(&dir);
+    }
+}

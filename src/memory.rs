@@ -1,0 +1,466 @@
+//! Live macOS memory headroom, pressure, swap guard, and bounded relief policy.
+//!
+//! Operates on live usable memory and kernel pressure rather than fixed installed-RAM
+//! tiers so equivalent headroom receives equivalent treatment across Macs.
+
+use std::time::{Duration, Instant};
+
+pub const GIB: u64 = 1024 * 1024 * 1024;
+pub const MIB: u64 = 1024 * 1024;
+
+/// Uniform live-headroom thresholds (matching Mocal's resource policy).
+pub const SOFT_HEADROOM_BYTES: u64 = 4 * GIB;
+pub const HARD_HEADROOM_BYTES: u64 = 2 * GIB;
+pub const SWAP_TRIGGER_BYTES: u64 = GIB;
+pub const SWAP_GROWTH_STEP_BYTES: u64 = 64 * MIB;
+pub const SWAP_LATCH_SECS: u64 = 2;
+
+pub const MIN_EXPERT_SLOTS: usize = 32;
+pub const GROW_COOLDOWN_SECS: u64 = 30;
+pub const RELIEF_THROTTLE_MS: u64 = 250;
+pub const HARD_ABORT_READINGS: u32 = 3;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum PressureLevel {
+    Normal = 0,
+    Soft = 1,
+    Hard = 2,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MemorySample {
+    /// Reclaimable headroom: free + inactive + purgeable bytes.
+    pub available_bytes: u64,
+    /// macOS `kern.memorystatus_vm_pressure_level`: 1=Normal, 2=Warn, 4=Critical.
+    pub kernel_pressure: i32,
+    /// System swap used (`vm.swapusage`).
+    pub swap_used_bytes: u64,
+    /// Process physical footprint (`task_vm_info.phys_footprint`).
+    pub footprint_bytes: u64,
+    /// Total physical RAM (`hw.memsize`).
+    pub total_ram_bytes: u64,
+}
+
+impl MemorySample {
+    /// Sample live macOS memory telemetry.
+    pub fn sample_macos() -> Self {
+        let mut kernel_pressure: i32 = 1;
+        let mut kp_size = std::mem::size_of::<i32>();
+        unsafe {
+            let name = b"kern.memorystatus_vm_pressure_level\0";
+            libc::sysctlbyname(
+                name.as_ptr() as *const libc::c_char,
+                &mut kernel_pressure as *mut i32 as *mut libc::c_void,
+                &mut kp_size,
+                std::ptr::null_mut(),
+                0,
+            );
+        }
+
+        let mut total_ram: u64 = 0;
+        let mut ram_size = std::mem::size_of::<u64>();
+        unsafe {
+            let name = b"hw.memsize\0";
+            libc::sysctlbyname(
+                name.as_ptr() as *const libc::c_char,
+                &mut total_ram as *mut u64 as *mut libc::c_void,
+                &mut ram_size,
+                std::ptr::null_mut(),
+                0,
+            );
+        }
+
+        #[repr(C)]
+        struct XswUsage {
+            xsu_total: u64,
+            xsu_avail: u64,
+            xsu_used: u64,
+            xsu_pagesize: u32,
+            xsu_encrypted: bool,
+        }
+        let mut swap = XswUsage {
+            xsu_total: 0,
+            xsu_avail: 0,
+            xsu_used: 0,
+            xsu_pagesize: 0,
+            xsu_encrypted: false,
+        };
+        let mut swap_size = std::mem::size_of::<XswUsage>();
+        unsafe {
+            let name = b"vm.swapusage\0";
+            libc::sysctlbyname(
+                name.as_ptr() as *const libc::c_char,
+                &mut swap as *mut XswUsage as *mut libc::c_void,
+                &mut swap_size,
+                std::ptr::null_mut(),
+                0,
+            );
+        }
+
+        let available_bytes = sample_vm_available_bytes();
+        let footprint_bytes = sample_phys_footprint_bytes();
+
+        Self {
+            available_bytes,
+            kernel_pressure,
+            swap_used_bytes: swap.xsu_used,
+            footprint_bytes,
+            total_ram_bytes: total_ram,
+        }
+    }
+}
+
+#[allow(deprecated)]
+fn sample_vm_available_bytes() -> u64 {
+    unsafe {
+        let mut stats: libc::vm_statistics64_data_t = std::mem::zeroed();
+        let mut count = (std::mem::size_of::<libc::vm_statistics64_data_t>()
+            / std::mem::size_of::<libc::integer_t>()) as libc::mach_msg_type_number_t;
+        let kr = libc::host_statistics64(
+            libc::mach_host_self(),
+            libc::HOST_VM_INFO64,
+            &mut stats as *mut _ as libc::host_info64_t,
+            &mut count,
+        );
+        if kr != libc::KERN_SUCCESS {
+            return 0;
+        }
+        let page = libc::vm_page_size as u64;
+        (stats.free_count as u64 + stats.inactive_count as u64 + stats.purgeable_count as u64)
+            .saturating_mul(page)
+    }
+}
+
+#[allow(deprecated)]
+fn sample_phys_footprint_bytes() -> u64 {
+    #[repr(C)]
+    struct TaskVmInfo {
+        virtual_size: u64,
+        region_count: i32,
+        page_size: i32,
+        resident_size: u64,
+        resident_size_peak: u64,
+        device: u64,
+        device_peak: u64,
+        internal: u64,
+        internal_peak: u64,
+        external: u64,
+        external_peak: u64,
+        reusable: u64,
+        reusable_peak: u64,
+        purgeable_volatile_pmap: u64,
+        purgeable_volatile_resident: u64,
+        purgeable_volatile_virtual: u64,
+        compressed: u64,
+        compressed_peak: u64,
+        compressed_lifetime: u64,
+        phys_footprint: u64,
+        min_address: u64,
+        max_address: u64,
+        ledger_phys_footprint_peak: i64,
+        ledger_purgeable_nonvolatile: i64,
+        ledger_purgeable_novolatile_compressed: i64,
+        ledger_purgeable_volatile: i64,
+        ledger_purgeable_volatile_compressed: i64,
+        ledger_tag_network_nonvolatile: i64,
+        ledger_tag_network_nonvolatile_compressed: i64,
+        ledger_tag_network_volatile: i64,
+        ledger_tag_network_volatile_compressed: i64,
+        ledger_tag_media_footprint: i64,
+        ledger_tag_media_footprint_compressed: i64,
+        ledger_tag_graphics_footprint: i64,
+        ledger_tag_graphics_footprint_compressed: i64,
+        ledger_tag_graphics_footprint_neural: i64,
+        ledger_tag_graphics_footprint_neural_compressed: i64,
+        ledger_neural_footprint: i64,
+        ledger_neural_footprint_compressed: i64,
+        limit_bytes_remaining: u64,
+        decompressions: i32,
+        ledger_swapins: i64,
+        ledger_tag_neural_nofootprint: i64,
+        ledger_tag_neural_nofootprint_compressed: i64,
+    }
+    const TASK_VM_INFO: libc::task_flavor_t = 22;
+    unsafe {
+        let mut info: TaskVmInfo = std::mem::zeroed();
+        let mut count = (std::mem::size_of::<TaskVmInfo>()
+            / std::mem::size_of::<libc::integer_t>()) as libc::mach_msg_type_number_t;
+        let kr = libc::task_info(
+            libc::mach_task_self(),
+            TASK_VM_INFO,
+            &mut info as *mut _ as libc::task_info_t,
+            &mut count,
+        );
+        if kr == libc::KERN_SUCCESS {
+            info.phys_footprint
+        } else {
+            0
+        }
+    }
+}
+
+/// Evaluates live pressure with swap-growth latching.
+pub struct MemoryMonitor {
+    last_swap_bytes: Option<u64>,
+    swap_latch_until: Option<Instant>,
+    last_pressure_at: Option<Instant>,
+}
+
+impl MemoryMonitor {
+    pub fn new() -> Self {
+        Self {
+            last_swap_bytes: None,
+            swap_latch_until: None,
+            last_pressure_at: None,
+        }
+    }
+
+    pub fn evaluate(&mut self, sample: MemorySample, now: Instant) -> PressureLevel {
+        let mut level = if sample.available_bytes < HARD_HEADROOM_BYTES {
+            PressureLevel::Hard
+        } else if sample.available_bytes < SOFT_HEADROOM_BYTES {
+            PressureLevel::Soft
+        } else {
+            PressureLevel::Normal
+        };
+
+        // Kernel VM pressure overrides regardless of process footprint.
+        if sample.kernel_pressure >= 4 {
+            level = PressureLevel::Hard;
+        } else if sample.kernel_pressure >= 2 && level < PressureLevel::Soft {
+            level = PressureLevel::Soft;
+        }
+
+        // Secondary swap-growth policy: > 1 GiB swap and >= 64 MiB growth latches Soft for 2 s.
+        if let Some(prev_swap) = self.last_swap_bytes {
+            if sample.swap_used_bytes > SWAP_TRIGGER_BYTES
+                && sample.swap_used_bytes.saturating_sub(prev_swap) >= SWAP_GROWTH_STEP_BYTES
+            {
+                self.swap_latch_until = Some(now + Duration::from_secs(SWAP_LATCH_SECS));
+            }
+        }
+        self.last_swap_bytes = Some(sample.swap_used_bytes);
+
+        if let Some(until) = self.swap_latch_until {
+            if now < until && level < PressureLevel::Soft {
+                level = PressureLevel::Soft;
+            }
+        }
+
+        if level > PressureLevel::Normal {
+            self.last_pressure_at = Some(now);
+        }
+
+        level
+    }
+
+    /// True if enough quiet time has elapsed since the last pressure event to allow growth.
+    pub fn growth_allowed(&self, now: Instant) -> bool {
+        match self.last_pressure_at {
+            None => true,
+            Some(t) => now.saturating_duration_since(t) >= Duration::from_secs(GROW_COOLDOWN_SECS),
+        }
+    }
+}
+
+/// Compute target per-layer expert slots from live headroom.
+///
+/// - Shrinks immediately when headroom is tight.
+/// - Grows only when `growth_allowed` is true and the increase is at least 25%.
+/// - Never exceeds `num_experts` or drops below `MIN_EXPERT_SLOTS`.
+pub fn target_expert_slots(
+    sample: MemorySample,
+    current_slots: usize,
+    bytes_per_slot_all_layers: u64,
+    num_experts: usize,
+    growth_allowed: bool,
+    pinned_slots: Option<usize>,
+) -> usize {
+    if let Some(pin) = pinned_slots {
+        return pin.clamp(MIN_EXPERT_SLOTS, num_experts);
+    }
+    if bytes_per_slot_all_layers == 0 {
+        return num_experts;
+    }
+
+    // Reserve 5% of RAM clamped to 1..4 GiB.
+    let reserve = (sample.total_ram_bytes / 20).clamp(GIB, 4 * GIB);
+    let held_expert_bytes = current_slots as u64 * bytes_per_slot_all_layers;
+    let spare = sample.available_bytes.saturating_sub(reserve);
+    let budget = (held_expert_bytes.saturating_add(spare)) * 3 / 4;
+    let desired = ((budget / bytes_per_slot_all_layers) as usize)
+        .clamp(MIN_EXPERT_SLOTS, num_experts);
+
+    if desired < current_slots {
+        // Shrink immediately.
+        desired
+    } else if desired > current_slots {
+        if !growth_allowed {
+            return current_slots;
+        }
+        // Require >= 25% step or reaching full residency to prevent oscillation.
+        let min_step = current_slots + (current_slots / 4).max(1);
+        if desired >= min_step || desired == num_experts {
+            desired
+        } else {
+            current_slots
+        }
+    } else {
+        current_slots
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ReliefAction {
+    None,
+    CacheFlush,
+    EvictRamPrefixCache,
+    HalveExperts,
+    AbortOverloaded,
+}
+
+/// Bounded, throttled in-generation relief ladder.
+pub struct ReliefLadder {
+    last_check: Option<Instant>,
+    cache_flushed: bool,
+    ram_cache_evicted: bool,
+    consecutive_hard_exhausted: u32,
+}
+
+impl ReliefLadder {
+    pub fn new() -> Self {
+        Self {
+            last_check: None,
+            cache_flushed: false,
+            ram_cache_evicted: false,
+            consecutive_hard_exhausted: 0,
+        }
+    }
+
+    pub fn reset(&mut self) {
+        self.cache_flushed = false;
+        self.ram_cache_evicted = false;
+        self.consecutive_hard_exhausted = 0;
+    }
+
+    /// Evaluate at most once per `RELIEF_THROTTLE_MS` during generation.
+    pub fn step(
+        &mut self,
+        level: PressureLevel,
+        current_expert_slots: usize,
+        experts_pinned: bool,
+        now: Instant,
+    ) -> ReliefAction {
+        if let Some(prev) = self.last_check {
+            if now.saturating_duration_since(prev) < Duration::from_millis(RELIEF_THROTTLE_MS) {
+                return ReliefAction::None;
+            }
+        }
+        self.last_check = Some(now);
+
+        if level == PressureLevel::Normal {
+            self.reset();
+            return ReliefAction::None;
+        }
+
+        if !self.cache_flushed {
+            self.cache_flushed = true;
+            return ReliefAction::CacheFlush;
+        }
+        if !self.ram_cache_evicted {
+            self.ram_cache_evicted = true;
+            return ReliefAction::EvictRamPrefixCache;
+        }
+        if !experts_pinned && current_expert_slots > MIN_EXPERT_SLOTS {
+            return ReliefAction::HalveExperts;
+        }
+
+        if level == PressureLevel::Hard {
+            self.consecutive_hard_exhausted += 1;
+            if self.consecutive_hard_exhausted >= HARD_ABORT_READINGS {
+                return ReliefAction::AbortOverloaded;
+            }
+        } else {
+            self.consecutive_hard_exhausted = 0;
+        }
+        ReliefAction::None
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample(avail_gib: u64, kp: i32, swap_mib: u64, total_gib: u64) -> MemorySample {
+        MemorySample {
+            available_bytes: avail_gib * GIB,
+            kernel_pressure: kp,
+            swap_used_bytes: swap_mib * MIB,
+            footprint_bytes: 4 * GIB,
+            total_ram_bytes: total_gib * GIB,
+        }
+    }
+
+    #[test]
+    fn uniform_headroom_independent_of_installed_ram() {
+        let now = Instant::now();
+        let mut m1 = MemoryMonitor::new();
+        let mut m2 = MemoryMonitor::new();
+        assert_eq!(m1.evaluate(sample(6, 1, 0, 16), now), PressureLevel::Normal);
+        assert_eq!(m2.evaluate(sample(6, 1, 0, 64), now), PressureLevel::Normal);
+        assert_eq!(m1.evaluate(sample(3, 1, 0, 16), now), PressureLevel::Soft);
+        assert_eq!(m2.evaluate(sample(3, 1, 0, 64), now), PressureLevel::Soft);
+        assert_eq!(m1.evaluate(sample(1, 1, 0, 16), now), PressureLevel::Hard);
+        assert_eq!(m2.evaluate(sample(1, 1, 0, 64), now), PressureLevel::Hard);
+    }
+
+    #[test]
+    fn kernel_pressure_and_swap_growth_overrides() {
+        let t0 = Instant::now();
+        let mut m = MemoryMonitor::new();
+        // Kernel Warn escalates ample headroom to Soft
+        assert_eq!(m.evaluate(sample(12, 2, 0, 32), t0), PressureLevel::Soft);
+        // Kernel Critical escalates to Hard
+        assert_eq!(m.evaluate(sample(12, 4, 0, 32), t0), PressureLevel::Hard);
+        // Swap > 1 GiB + >= 64 MiB growth latches Soft for 2s
+        let mut m2 = MemoryMonitor::new();
+        assert_eq!(m2.evaluate(sample(12, 1, 1100, 32), t0), PressureLevel::Normal);
+        assert_eq!(m2.evaluate(sample(12, 1, 1170, 32), t0 + Duration::from_millis(500)), PressureLevel::Soft);
+        // Still latched 1s later even without new growth
+        assert_eq!(m2.evaluate(sample(12, 1, 1170, 32), t0 + Duration::from_millis(1500)), PressureLevel::Soft);
+        // Clears after 2s
+        assert_eq!(m2.evaluate(sample(12, 1, 1170, 32), t0 + Duration::from_secs(3)), PressureLevel::Normal);
+    }
+
+    #[test]
+    fn relief_ladder_order_and_persistent_hard_abort() {
+        let mut ladder = ReliefLadder::new();
+        let t0 = Instant::now();
+        assert_eq!(ladder.step(PressureLevel::Soft, 128, false, t0), ReliefAction::CacheFlush);
+        // Throttled within 250ms
+        assert_eq!(ladder.step(PressureLevel::Soft, 128, false, t0 + Duration::from_millis(100)), ReliefAction::None);
+        assert_eq!(ladder.step(PressureLevel::Soft, 128, false, t0 + Duration::from_millis(300)), ReliefAction::EvictRamPrefixCache);
+        assert_eq!(ladder.step(PressureLevel::Soft, 128, false, t0 + Duration::from_millis(600)), ReliefAction::HalveExperts);
+        assert_eq!(ladder.step(PressureLevel::Soft, 64, false, t0 + Duration::from_millis(900)), ReliefAction::HalveExperts);
+        // At floor (32), Soft does not abort
+        assert_eq!(ladder.step(PressureLevel::Soft, 32, false, t0 + Duration::from_millis(1200)), ReliefAction::None);
+        // Persistent Hard aborts only on 3rd consecutive reading
+        assert_eq!(ladder.step(PressureLevel::Hard, 32, false, t0 + Duration::from_millis(1500)), ReliefAction::None);
+        assert_eq!(ladder.step(PressureLevel::Hard, 32, false, t0 + Duration::from_millis(1800)), ReliefAction::None);
+        assert_eq!(ladder.step(PressureLevel::Hard, 32, false, t0 + Duration::from_millis(2100)), ReliefAction::AbortOverloaded);
+    }
+
+    #[test]
+    fn expert_slot_sizing_shrinks_immediately_and_grows_with_hysteresis() {
+        let bytes_per_slot = 56 * MIB; // ~14 GiB for 256 slots
+        // Shrinks immediately even when growth_allowed=false
+        let s_tight = sample(4, 1, 0, 32);
+        let shrunk = target_expert_slots(s_tight, 256, bytes_per_slot, 256, false, None);
+        assert!(shrunk < 256);
+        // Does not grow during cooldown
+        let s_ample = sample(20, 1, 0, 32);
+        assert_eq!(target_expert_slots(s_ample, 64, bytes_per_slot, 256, false, None), 64);
+        // Grows after cooldown
+        assert_eq!(target_expert_slots(s_ample, 64, bytes_per_slot, 256, true, None), 256);
+    }
+}
