@@ -531,7 +531,7 @@ fn handle_job(
     };
 
     let mut processed = 0usize;
-    let prefill_chunk = if model.current_expert_slots() >= model.config.num_experts {
+    let prefill_chunk = if model.current_expert_slots() >= 128 {
         1024
     } else {
         PREFILL_CHUNK_SIZE
@@ -539,6 +539,12 @@ fn handle_job(
     for (segment, wants_logits, snapshot_after) in prefill_segments {
         for (chunk_idx, chunk) in segment.chunks(prefill_chunk).enumerate() {
             if job.cancelled.load(Ordering::Relaxed) {
+                // Preserve completed prefill progress in the prefix cache so a client retry
+                // resumes from the cached prefix instead of restarting long prefills from 0.
+                if processed >= 1024 {
+                    prefix_cache.insert(cache);
+                    mlx::clear_cache();
+                }
                 flush_telemetry(
                     telemetry_path,
                     &TelemetryRecord {
@@ -567,6 +573,11 @@ fn handle_job(
             if compute_logits {
                 logits.eval();
                 last_logits = Some(logits);
+            }
+            // Periodically release transient Metal buffers during long prefills so
+            // gpu_cache_bytes does not bloat and trigger unnecessary Soft pressure.
+            if (chunk_idx + 1) % 4 == 0 {
+                mlx::clear_cache();
             }
 
             // Mid-prefill live pressure check.
