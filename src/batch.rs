@@ -35,7 +35,12 @@ fn prompt(model_type: &str, chat: &[Msg]) -> String {
     s
 }
 
+const BATCH_METAL_CACHE_LIMIT_BYTES: usize = 512 * 1024 * 1024;
+
 pub fn run(model_dir: &Path) -> io::Result<()> {
+    // Bound MLX's Metal buffer cache so per-step intermediates in batched
+    // decoding do not bloat unified memory (e.g. >22 GB on 1.7B models).
+    mlx::set_cache_limit(BATCH_METAL_CACHE_LIMIT_BYTES);
     let model = DenseModel::load(model_dir)?;
     let tok = Bpe::load(model_dir)?;
     let mut out = io::stdout().lock();
@@ -68,4 +73,16 @@ pub fn run(model_dir: &Path) -> io::Result<()> {
         out.flush()?;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn batch_cache_limit_roundtrips_through_mlx() {
+        let prev = mlx::set_cache_limit(BATCH_METAL_CACHE_LIMIT_BYTES);
+        let applied = mlx::set_cache_limit(prev);
+        assert_eq!(applied, BATCH_METAL_CACHE_LIMIT_BYTES);
+    }
 }
