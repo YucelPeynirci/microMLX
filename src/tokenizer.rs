@@ -474,11 +474,8 @@ fn parse_xml_tool_call(body: &str) -> Option<(String, String)> {
         let val_start = &after_p[p_gt + 1..];
         let Some(p_end) = val_start.find("</parameter>") else { break };
         let raw_val = &val_start[..p_end];
-        let val_str = raw_val
-            .strip_prefix('\n')
-            .unwrap_or(raw_val)
-            .strip_suffix('\n')
-            .unwrap_or(raw_val);
+        let val_str = raw_val.strip_prefix('\n').unwrap_or(raw_val);
+        let val_str = val_str.strip_suffix('\n').unwrap_or(val_str);
         let parsed = serde_json::from_str::<serde_json::Value>(val_str)
             .unwrap_or_else(|_| serde_json::Value::String(val_str.to_string()));
         if !key.is_empty() {

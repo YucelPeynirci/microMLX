@@ -1348,8 +1348,11 @@ impl Qwen4Model {
         if target == self.current_expert_slots {
             return Ok(());
         }
-        for layer in &mut self.layers {
+        for (i, layer) in self.layers.iter_mut().enumerate() {
             layer.mlp.experts.resize(target)?;
+            if (i + 1) % 4 == 0 {
+                crate::mlx::clear_cache();
+            }
         }
         self.current_expert_slots = target;
         crate::mlx::clear_cache();

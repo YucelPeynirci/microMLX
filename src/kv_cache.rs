@@ -183,6 +183,7 @@ impl PrefixCache {
     }
 
     /// Store a prefix snapshot in RAM and optionally persist to SSD.
+    #[allow(dead_code)]
     pub fn insert(&mut self, cache: ModelCache) {
         self.insert_with_policy(cache, true);
     }

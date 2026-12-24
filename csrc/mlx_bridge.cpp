@@ -1,8 +1,10 @@
 #include "mlx_bridge.h"
 
 #include <mlx/mlx.h>
+#include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <exception>
 #include <optional>
 #include <string>
 #include <vector>
@@ -75,15 +77,25 @@ void mlx_c_reset_peak_memory(void) { mx::reset_peak_memory(); }
 
 MlxArr* mlx_c_clone(const MlxArr* a) { return new MlxArr(a->arr); }
 void mlx_c_free(MlxArr* a) { delete a; }
-void mlx_c_eval(MlxArr* a) { mx::eval(a->arr); }
+void mlx_c_eval(MlxArr* a) {
+    try {
+        mx::eval(a->arr);
+    } catch (const std::exception& e) {
+        std::fprintf(stderr, "microMLX mlx_c_eval exception: %s\n", e.what());
+    }
+}
 
 void mlx_c_eval_many(MlxArr* const* arrs, size_t count) {
-    std::vector<mx::array> v;
-    v.reserve(count);
-    for (size_t i = 0; i < count; ++i) {
-        if (arrs[i]) v.push_back(arrs[i]->arr);
+    try {
+        std::vector<mx::array> v;
+        v.reserve(count);
+        for (size_t i = 0; i < count; ++i) {
+            if (arrs[i]) v.push_back(arrs[i]->arr);
+        }
+        if (!v.empty()) mx::eval(v);
+    } catch (const std::exception& e) {
+        std::fprintf(stderr, "microMLX mlx_c_eval_many exception: %s\n", e.what());
     }
-    if (!v.empty()) mx::eval(v);
 }
 
 int mlx_c_ndim(const MlxArr* a) { return static_cast<int>(a->arr.ndim()); }
@@ -100,21 +112,31 @@ MlxArr* mlx_c_from_bytes(const void* data, size_t nbytes, const int* shape, int 
 }
 
 int mlx_c_to_bytes(const MlxArr* a, void* out, size_t max_bytes) {
-    mx::array c = mx::contiguous(a->arr);
-    mx::eval(c);
-    size_t n = c.nbytes();
-    if (n > max_bytes) return -1;
-    if (n > 0) std::memcpy(out, c.data<uint8_t>(), n);
-    return 0;
+    try {
+        mx::array c = mx::contiguous(a->arr);
+        mx::eval(c);
+        size_t n = c.nbytes();
+        if (n > max_bytes) return -1;
+        if (n > 0) std::memcpy(out, c.data<uint8_t>(), n);
+        return 0;
+    } catch (const std::exception& e) {
+        std::fprintf(stderr, "microMLX mlx_c_to_bytes exception: %s\n", e.what());
+        return -1;
+    }
 }
 
 int mlx_c_write_bytes_at(MlxArr* a, size_t byte_offset, const void* data, size_t nbytes) {
-    mx::eval(a->arr);
-    if (byte_offset + nbytes > a->arr.nbytes()) return -1;
-    if (nbytes > 0 && data) {
-        std::memcpy(a->arr.data<uint8_t>() + byte_offset, data, nbytes);
+    try {
+        mx::eval(a->arr);
+        if (byte_offset + nbytes > a->arr.nbytes()) return -1;
+        if (nbytes > 0 && data) {
+            std::memcpy(a->arr.data<uint8_t>() + byte_offset, data, nbytes);
+        }
+        return 0;
+    } catch (const std::exception& e) {
+        std::fprintf(stderr, "microMLX mlx_c_write_bytes_at exception: %s\n", e.what());
+        return -1;
     }
-    return 0;
 }
 
 int32_t mlx_c_item_i32(const MlxArr* a) {

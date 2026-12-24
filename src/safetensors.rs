@@ -38,6 +38,11 @@ impl MappedShard {
         if ptr == libc::MAP_FAILED {
             return None;
         }
+        unsafe {
+            // Hint random access so PLE n-gram and MoE expert lookups do not trigger
+            // aggressive sequential OS page-cache read-ahead across 28+ GiB shards.
+            libc::madvise(ptr, len, libc::MADV_RANDOM);
+        }
         Some(Self {
             ptr: ptr as *const u8,
             len,

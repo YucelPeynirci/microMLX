@@ -266,11 +266,21 @@ impl LayerExpertCache {
         let idx_i32: Vec<i32> = keep_slots.iter().map(|&s| s as i32).collect();
         let idx_arr = Array::from_i32_slice(&idx_i32, &[idx_i32.len() as i32]);
 
-        let mut next_gate = ProjCache::alloc(&self.store, &self.spec.gate, target)?;
-        let mut next_up = ProjCache::alloc(&self.store, &self.spec.up, target)?;
-        let mut next_down = ProjCache::alloc(&self.store, &self.spec.down, target)?;
+        let resize_proj = |old: &mut ProjCache, keys: &ExpertProjKeys| -> io::Result<()> {
+            if idx_i32.len() == target {
+                // Fast shrink path: `take` directly produces [target, ...] without allocating
+                // an extra zero-filled buffer or running `slice_update`.
+                let weight = old.weight.take(&idx_arr, 0);
+                let scales = old.scales.take(&idx_arr, 0);
+                let biases = old.biases.take(&idx_arr, 0);
+                Array::eval_many(&[&weight, &scales, &biases]);
+                old.weight = weight;
+                old.scales = scales;
+                old.biases = biases;
+                return Ok(());
+            }
 
-        let copy_kept = |old: &ProjCache, new: &mut ProjCache| {
+            let mut next = ProjCache::alloc(&self.store, keys, target)?;
             let kept_w = old.weight.take(&idx_arr, 0);
             let kept_s = old.scales.take(&idx_arr, 0);
             let kept_b = old.biases.take(&idx_arr, 0);
@@ -287,23 +297,22 @@ impl LayerExpertCache {
                 s_start.push(0);
                 s_stop.push(d);
             }
-            new.weight = new.weight.slice_update(&kept_w, &w_start, &w_stop);
-            new.scales = new.scales.slice_update(&kept_s, &s_start, &s_stop);
-            new.biases = new.biases.slice_update(&kept_b, &s_start, &s_stop);
-            new.eval();
+            next.weight = next.weight.slice_update(&kept_w, &w_start, &w_stop);
+            next.scales = next.scales.slice_update(&kept_s, &s_start, &s_stop);
+            next.biases = next.biases.slice_update(&kept_b, &s_start, &s_stop);
+            next.eval();
+            *old = next;
+            Ok(())
         };
 
-        copy_kept(&self.gate, &mut next_gate);
-        copy_kept(&self.up, &mut next_up);
-        copy_kept(&self.down, &mut next_down);
+        resize_proj(&mut self.gate, &self.spec.gate)?;
+        resize_proj(&mut self.up, &self.spec.up)?;
+        resize_proj(&mut self.down, &self.spec.down)?;
 
         for (new_slot, exp) in old_experts.into_iter().enumerate() {
             new_lrfu.install(new_slot, exp);
         }
 
-        self.gate = next_gate;
-        self.up = next_up;
-        self.down = next_down;
         self.lrfu = new_lrfu;
         Ok(())
     }

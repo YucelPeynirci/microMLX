@@ -287,8 +287,9 @@ pub fn target_expert_slots(
         return num_experts;
     }
 
-    // Reserve 5% of RAM clamped to 1..4 GiB.
-    let reserve = (sample.total_ram_bytes / 20).clamp(GIB, 4 * GIB);
+    // Reserve at least SOFT_HEADROOM_BYTES (4 GiB) uniformly so growing experts never
+    // self-induces Soft memory pressure or swap writes across any Mac RAM size.
+    let reserve = SOFT_HEADROOM_BYTES;
     let held_expert_bytes = current_slots as u64 * bytes_per_slot_all_layers;
     let spare = sample.available_bytes.saturating_sub(reserve);
     let budget = (held_expert_bytes.saturating_add(spare)) * 3 / 4;
@@ -299,13 +300,20 @@ pub fn target_expert_slots(
         // Shrink immediately.
         desired
     } else if desired > current_slots {
-        if !growth_allowed {
+        if !growth_allowed
+            || sample.kernel_pressure >= 2
+            || sample.swap_used_bytes > SWAP_TRIGGER_BYTES
+        {
             return current_slots;
         }
-        // Require >= 25% step or reaching full residency to prevent oscillation.
+        // Require >= 25% step or reaching full residency to prevent oscillation,
+        // and cap single-step growth to 2x current_slots so one request never stalls
+        // allocating the entire expert table at once.
         let min_step = current_slots + (current_slots / 4).max(1);
-        if desired >= min_step || desired == num_experts {
-            desired
+        let max_step = current_slots.saturating_mul(2).min(num_experts);
+        let capped = desired.min(max_step);
+        if capped >= min_step || capped == num_experts {
+            capped
         } else {
             current_slots
         }
@@ -473,7 +481,13 @@ mod tests {
         // Does not grow during cooldown
         let s_ample = sample(20, 1, 0, 32);
         assert_eq!(target_expert_slots(s_ample, 64, bytes_per_slot, 256, false, None), 64);
-        // Grows after cooldown
-        assert_eq!(target_expert_slots(s_ample, 64, bytes_per_slot, 256, true, None), 256);
+        // Does not grow when swap exceeds trigger or kernel pressure is elevated
+        assert_eq!(target_expert_slots(sample(20, 1, 1500, 32), 64, bytes_per_slot, 256, true, None), 64);
+        assert_eq!(target_expert_slots(sample(20, 2, 0, 32), 64, bytes_per_slot, 256, true, None), 64);
+        // Grows gradually (at most 2x per step) after cooldown
+        assert_eq!(target_expert_slots(s_ample, 64, bytes_per_slot, 256, true, None), 128);
+        assert_eq!(target_expert_slots(s_ample, 128, bytes_per_slot, 256, true, None), 256);
+        // Does not grow when available headroom is at or below SOFT_HEADROOM_BYTES (4 GiB)
+        assert_eq!(target_expert_slots(sample(4, 1, 0, 32), 32, bytes_per_slot, 256, true, None), 32);
     }
 }

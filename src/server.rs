@@ -34,6 +34,69 @@ const METAL_CACHE_LIMIT_BYTES: usize = 1024 * 1024 * 1024;
 const SSD_PERSIST_MIN_NEW_TOKENS: usize = 2048;
 const TOOL_CALL_OPEN_TAG: &str = "<tool_call>";
 
+#[cfg(target_os = "macos")]
+extern "C" {
+    fn malloc_zone_pressure_relief(zone: *mut std::ffi::c_void, goal: usize) -> usize;
+}
+
+fn release_heap_memory() {
+    #[cfg(target_os = "macos")]
+    unsafe {
+        let _ = malloc_zone_pressure_relief(std::ptr::null_mut(), 0);
+    }
+}
+
+/// Incrementally drain valid UTF-8 from `buf`, replacing genuinely invalid byte sequences
+/// with U+FFFD so a single malformed BPE byte never freezes subsequent streamed output,
+/// while preserving incomplete multi-byte trailing sequences for the next token.
+pub(crate) fn drain_utf8_buf(buf: &mut Vec<u8>) -> Option<String> {
+    if buf.is_empty() {
+        return None;
+    }
+    let mut out = String::new();
+    loop {
+        match std::str::from_utf8(buf) {
+            Ok(valid) => {
+                out.push_str(valid);
+                buf.clear();
+                break;
+            }
+            Err(e) => {
+                let valid_len = e.valid_up_to();
+                if valid_len > 0 {
+                    if let Ok(prefix) = std::str::from_utf8(&buf[..valid_len]) {
+                        out.push_str(prefix);
+                    }
+                    buf.drain(..valid_len);
+                }
+                if let Some(err_len) = e.error_len() {
+                    out.push('\u{FFFD}');
+                    let drop_len = err_len.min(buf.len());
+                    buf.drain(..drop_len);
+                    if buf.is_empty() {
+                        break;
+                    }
+                } else {
+                    // Incomplete multi-byte sequence at the end; wait for next token.
+                    break;
+                }
+            }
+        }
+    }
+    if out.is_empty() {
+        None
+    } else {
+        Some(out)
+    }
+}
+
+struct CancelOnDrop(Arc<AtomicBool>);
+impl Drop for CancelOnDrop {
+    fn drop(&mut self) {
+        self.0.store(true, Ordering::Relaxed);
+    }
+}
+
 static PRNG_STATE: AtomicU64 = AtomicU64::new(0x9E37_79B9_7F4A_7C15);
 
 /// Incremental filter that suppresses `<tool_call>...` from streamed assistant text
@@ -327,6 +390,7 @@ pub async fn run_server(cfg: EngineConfig) -> Result<(), Box<dyn std::error::Err
                         prefix_cache.evict_ram();
                         model = None;
                         mlx::clear_cache();
+                        release_heap_memory();
                         expert_slots_worker.store(0, Ordering::Relaxed);
                         last_idle_check = Instant::now();
                     } else if last_idle_check.elapsed() >= Duration::from_secs(5) {
@@ -445,7 +509,7 @@ fn handle_job(
     expert_slots_atomic: &AtomicUsize,
     job: WorkerJob,
 ) {
-    if job.cancelled.load(Ordering::Relaxed) {
+    if job.cancelled.load(Ordering::Relaxed) || job.tx.is_closed() {
         return;
     }
     let now = Instant::now();
@@ -460,6 +524,7 @@ fn handle_job(
             let _ = model.resize_experts(MIN_EXPERT_SLOTS);
             expert_slots_atomic.store(model.current_expert_slots(), Ordering::Relaxed);
         }
+        release_heap_memory();
         let recheck = monitor.evaluate(MemorySample::sample_macos(), Instant::now());
         if recheck == PressureLevel::Hard {
             let _ = job.tx.blocking_send(StreamItem::Overloaded(
@@ -549,13 +614,18 @@ fn handle_job(
     };
     for (segment, wants_logits, snapshot_after) in prefill_segments {
         for (chunk_idx, chunk) in segment.chunks(prefill_chunk).enumerate() {
-            if job.cancelled.load(Ordering::Relaxed) {
-                // Preserve completed prefill progress in the prefix cache so a client retry
-                // resumes from the cached prefix instead of restarting long prefills from 0.
-                if processed >= 1024 {
-                    prefix_cache.insert(cache);
-                    mlx::clear_cache();
+            if job.cancelled.load(Ordering::Relaxed) || job.tx.is_closed() {
+                // Preserve completed prefill progress in RAM (skipping synchronous SSD writes
+                // so cancellation returns immediately and never writes under pressure).
+                if processed >= 1024
+                    && monitor.evaluate(MemorySample::sample_macos(), Instant::now())
+                        == PressureLevel::Normal
+                {
+                    prefix_cache.insert_with_policy(cache, false);
+                } else {
+                    drop(cache);
                 }
+                mlx::clear_cache();
                 flush_telemetry(
                     telemetry_path,
                     &TelemetryRecord {
@@ -602,6 +672,9 @@ fn handle_job(
                 cfg.pinned_expert_slots.is_some(),
                 expert_slots_atomic,
             ) {
+                drop(cache);
+                mlx::clear_cache();
+                release_heap_memory();
                 let _ = job.tx.blocking_send(StreamItem::Overloaded(
                     "Memory pressure remained critical during prefill.".into(),
                 ));
@@ -655,7 +728,7 @@ fn handle_job(
     let mut cancelled = false;
 
     for _ in 0..max_new {
-        if job.cancelled.load(Ordering::Relaxed) {
+        if job.cancelled.load(Ordering::Relaxed) || job.tx.is_closed() {
             cancelled = true;
             break;
         }
@@ -675,9 +748,7 @@ fn handle_job(
             in_think = true;
         } else {
             utf8_buf.extend_from_slice(&tokenizer.decode_token_bytes(next_u32));
-            if let Ok(text) = std::str::from_utf8(&utf8_buf) {
-                let piece = text.to_string();
-                utf8_buf.clear();
+            if let Some(piece) = drain_utf8_buf(&mut utf8_buf) {
                 if in_think {
                     if job
                         .tx
@@ -720,6 +791,9 @@ fn handle_job(
             cfg.pinned_expert_slots.is_some(),
             expert_slots_atomic,
         ) {
+            drop(cache);
+            mlx::clear_cache();
+            release_heap_memory();
             let _ = job.tx.blocking_send(StreamItem::Overloaded(
                 "Memory pressure remained critical during generation.".into(),
             ));
@@ -884,6 +958,9 @@ async fn chat_completions_handler(
     let model_id = req.model.clone().unwrap_or_else(|| st.model_id.clone());
     let (tx, mut rx) = mpsc::channel::<StreamItem>(64);
     let cancelled = Arc::new(AtomicBool::new(false));
+    // Guard cancels the worker job if the HTTP client disconnects before completion
+    // (applies to BOTH non-streaming and streaming requests).
+    let cancel_guard = CancelOnDrop(Arc::clone(&cancelled));
     let job = WorkerJob {
         req,
         tx,
@@ -992,16 +1069,9 @@ async fn chat_completions_handler(
     }
 
     // Streaming SSE response. Dropping the stream sets `cancelled` immediately (even during prefill).
-    struct CancelOnDrop(Arc<AtomicBool>);
-    impl Drop for CancelOnDrop {
-        fn drop(&mut self) {
-            self.0.store(true, Ordering::Relaxed);
-        }
-    }
-
     let (sse_tx, sse_rx) = mpsc::channel::<Result<Event, Infallible>>(64);
     tokio::spawn(async move {
-        let _guard = CancelOnDrop(cancelled);
+        let _guard = cancel_guard;
         loop {
             let item = tokio::select! {
                 _ = sse_tx.closed() => break,
@@ -1179,5 +1249,22 @@ mod tests {
         let mut forced = base;
         forced.enable_thinking = Some(true);
         assert!(should_enable_thinking(&forced));
+    }
+
+    #[test]
+    fn drain_utf8_buf_handles_split_multibyte_and_invalid_bytes() {
+        let mut buf = Vec::new();
+        // Split 2-byte Turkish character 'ş' (0xC5 0x9F) across two tokens.
+        buf.extend_from_slice(&[b'a', 0xC5]);
+        assert_eq!(drain_utf8_buf(&mut buf).as_deref(), Some("a"));
+        assert_eq!(buf, vec![0xC5]);
+        buf.push(0x9F);
+        assert_eq!(drain_utf8_buf(&mut buf).as_deref(), Some("ş"));
+        assert!(buf.is_empty());
+
+        // Lone invalid continuation byte must not freeze subsequent valid text.
+        buf.extend_from_slice(&[0xFF, b'o', b'k']);
+        assert_eq!(drain_utf8_buf(&mut buf).as_deref(), Some("\u{FFFD}ok"));
+        assert!(buf.is_empty());
     }
 }
