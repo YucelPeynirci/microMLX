@@ -17,6 +17,16 @@ Originally built for [Mocal](https://github.com/YucelPeynirci/Mocal).
 - **RAM + Bounded SSD Prefix Cache (`src/kv_cache.rs`):** Snapshots attention KV, GatedDeltaNet recurrent, and PLE states at chat turn boundaries in RAM and on disk with LRU eviction (`--ssd-cache-dir`, `--ssd-max-gb`).
 - **OpenAI-Compatible Server (`src/server.rs`):** Serves `/v1/chat/completions` (streaming SSE & non-streaming, `usage`, `reasoning_content`, JSON & XML `tool_calls`), `/v1/models`, `/health`, idle model unloading (`--idle-unload-secs`), and per-turn `telemetry.jsonl`.
 
+## Batch mode for small dense models
+
+`micromlx batch --model-dir <DIR>` loads an MLX-quantized `lfm2` (LFM2 / LFM2.5) or `qwen3` model once and reads JSON lines from stdin:
+
+```json
+{"chats":[[{"role":"user","content":"Hi"}]],"max_tokens":64,"temp":0.7,"seed":1,"debug":false}
+```
+
+and answers `{"texts":[...],"in":[prompt tokens],"out":[generated tokens]}` (`debug` adds `prompt_ids` / `token_ids`). Chats in one request are decoded together (left-padded). Sampling is seeded (`temp <= 0` is greedy). No prompt, prefix or KV cache is kept between requests. This mode does not touch the server, its prefix cache or the Qwen4 path. Thinking is disabled for Qwen3; input is not NFC-normalized.
+
 ## Requirements
 
 - Apple Silicon Mac (`arm64`, macOS 14.0+)

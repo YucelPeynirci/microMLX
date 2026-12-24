@@ -1,3 +1,6 @@
+mod batch;
+mod bpe;
+mod dense;
 mod experts;
 mod kv_cache;
 mod memory;
@@ -15,7 +18,8 @@ fn usage() -> ! {
         "microMLX — minimal Rust MLX inference engine for Mocal\n\
          Usage: micromlx --model-dir <DIR> [--host 127.0.0.1] [--port 18080]\n\
                          [--ssd-cache-dir <DIR>] [--ssd-max-gb 20]\n\
-                         [--expert-slots <N>] [--idle-unload-secs 0] [--vision off|lazy]"
+                         [--expert-slots <N>] [--idle-unload-secs 0] [--vision off|lazy]\n\
+                or: micromlx batch --model-dir <DIR>   (LFM2/Qwen3, JSON lines on stdin)"
     );
     std::process::exit(2);
 }
@@ -23,6 +27,17 @@ fn usage() -> ! {
 #[tokio::main]
 async fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
+    if args.first().map(String::as_str) == Some("batch") {
+        let dir = match args.get(1..3) {
+            Some([flag, dir]) if flag == "--model-dir" => PathBuf::from(dir),
+            _ => usage(),
+        };
+        if let Err(e) = batch::run(&dir) {
+            eprintln!("microMLX batch error: {e}");
+            std::process::exit(1);
+        }
+        return;
+    }
     let mut model_dir: Option<PathBuf> = None;
     let mut host = "127.0.0.1".to_string();
     let mut port: u16 = 18080;
