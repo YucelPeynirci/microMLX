@@ -432,39 +432,43 @@ impl LayerExpertCache {
             }
         }
 
-        // Load missing experts in bounded batches (<= MAX_MISS_BATCH) via `pread`.
+        // Load missing experts directly from mmap into victim slots (zero heap allocations),
+        // falling back to reusable scratch buffers only if a shard is not memory-mapped.
+        let mut scratch: Option<(Vec<u8>, Vec<u8>, Vec<u8>)> = None;
         for batch in missing.chunks(MAX_MISS_BATCH) {
-            let mut loaded = Vec::with_capacity(batch.len());
             for &exp in batch {
-                let mut gw = vec![0u8; self.gate.w_row_bytes];
-                let mut gs = vec![0u8; self.gate.s_row_bytes];
-                let mut gb = vec![0u8; self.gate.s_row_bytes];
-                let mut uw = vec![0u8; self.up.w_row_bytes];
-                let mut us = vec![0u8; self.up.s_row_bytes];
-                let mut ub = vec![0u8; self.up.s_row_bytes];
-                let mut dw = vec![0u8; self.down.w_row_bytes];
-                let mut ds = vec![0u8; self.down.s_row_bytes];
-                let mut db = vec![0u8; self.down.s_row_bytes];
-
-                self.store.read_row_into(&self.spec.gate.weight, exp, &mut gw)?;
-                self.store.read_row_into(&self.spec.gate.scales, exp, &mut gs)?;
-                self.store.read_row_into(&self.spec.gate.biases, exp, &mut gb)?;
-                self.store.read_row_into(&self.spec.up.weight, exp, &mut uw)?;
-                self.store.read_row_into(&self.spec.up.scales, exp, &mut us)?;
-                self.store.read_row_into(&self.spec.up.biases, exp, &mut ub)?;
-                self.store.read_row_into(&self.spec.down.weight, exp, &mut dw)?;
-                self.store.read_row_into(&self.spec.down.scales, exp, &mut ds)?;
-                self.store.read_row_into(&self.spec.down.biases, exp, &mut db)?;
-
-                loaded.push((exp, gw, gs, gb, uw, us, ub, dw, ds, db));
-            }
-            for (exp, gw, gs, gb, uw, us, ub, dw, ds, db) in loaded {
                 let slot = self.lrfu.pick_victim(&protected);
                 protected[slot] = true;
                 self.lrfu.install(slot, exp);
-                self.gate.update_slot(slot, &gw, &gs, &gb);
-                self.up.update_slot(slot, &uw, &us, &ub);
-                self.down.update_slot(slot, &dw, &ds, &db);
+
+                for (proj, keys) in [
+                    (&mut self.gate, &self.spec.gate),
+                    (&mut self.up, &self.spec.up),
+                    (&mut self.down, &self.spec.down),
+                ] {
+                    if let (Some(w), Some(s), Some(b)) = (
+                        self.store.row_slice(&keys.weight, exp),
+                        self.store.row_slice(&keys.scales, exp),
+                        self.store.row_slice(&keys.biases, exp),
+                    ) {
+                        proj.update_slot(slot, w, s, b);
+                    } else {
+                        let (wb, sb, bb) = scratch.get_or_insert_with(|| {
+                            (
+                                vec![0u8; proj.w_row_bytes],
+                                vec![0u8; proj.s_row_bytes],
+                                vec![0u8; proj.s_row_bytes],
+                            )
+                        });
+                        wb.resize(proj.w_row_bytes, 0);
+                        sb.resize(proj.s_row_bytes, 0);
+                        bb.resize(proj.s_row_bytes, 0);
+                        self.store.read_row_into(&keys.weight, exp, wb)?;
+                        self.store.read_row_into(&keys.scales, exp, sb)?;
+                        self.store.read_row_into(&keys.biases, exp, bb)?;
+                        proj.update_slot(slot, wb, sb, bb);
+                    }
+                }
             }
         }
 

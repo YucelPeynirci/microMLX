@@ -3,8 +3,8 @@
 
 use crate::kv_cache::PrefixCache;
 use crate::memory::{
-    target_expert_slots, MemoryMonitor, MemorySample, PressureLevel, ReliefAction, ReliefLadder,
-    MIN_EXPERT_SLOTS,
+    initial_expert_slots, target_expert_slots, MemoryMonitor, MemorySample, PressureLevel,
+    ReliefAction, ReliefLadder, GIB, MIN_EXPERT_SLOTS,
 };
 use crate::mlx::{self, Array};
 use crate::qwen4::Qwen4Model;
@@ -29,9 +29,10 @@ use tokio_stream::wrappers::ReceiverStream;
 
 const PREFILL_CHUNK_SIZE: usize = 512;
 const METAL_CACHE_LIMIT_BYTES: usize = 1024 * 1024 * 1024;
-/// Persist prefix snapshots to SSD only after substantial new prefill work,
-/// avoiding multi-gigabyte synchronous disk writes on every small incremental turn.
-const SSD_PERSIST_MIN_NEW_TOKENS: usize = 2048;
+/// Persist prefix snapshots to SSD only after substantial new prefill work in a
+/// multi-turn conversation, avoiding multi-hundred-MB disk writes on one-shot
+/// summarizer calls or short incremental turns.
+const SSD_PERSIST_MIN_NEW_TOKENS: usize = 6144;
 const TOOL_CALL_OPEN_TAG: &str = "<tool_call>";
 
 #[cfg(target_os = "macos")]
@@ -347,9 +348,11 @@ pub async fn run_server(cfg: EngineConfig) -> Result<(), Box<dyn std::error::Err
         // Bound MLX's idle Metal buffer cache so freed intermediates do not bloat
         // unified memory and trigger false macOS Soft memory pressure.
         mlx::set_cache_limit(METAL_CACHE_LIMIT_BYTES);
-        let initial_slots = worker_cfg
-            .pinned_expert_slots
-            .unwrap_or(MIN_EXPERT_SLOTS);
+        let initial_slots = initial_expert_slots(
+            MemorySample::sample_macos(),
+            256,
+            worker_cfg.pinned_expert_slots,
+        );
         let tokenizer = match Tokenizer::load(&worker_cfg.model_dir) {
             Ok(t) => t,
             Err(e) => {
@@ -374,11 +377,13 @@ pub async fn run_server(cfg: EngineConfig) -> Result<(), Box<dyn std::error::Err
             .as_ref()
             .map(|d| d.join("telemetry.jsonl"));
         let mut monitor = MemoryMonitor::new();
+        let mut idle_ladder = ReliefLadder::new();
         let mut last_idle_check = Instant::now();
         let mut last_activity = Instant::now();
 
         loop {
-            // Poll for incoming job with 5-second idle timeout for idle pressure relief / unload.
+            // While idle, keep RAM warm under Normal pressure and release via the exact
+            // same graduated ReliefLadder only when memory pressure arrives.
             let maybe_job = match job_rx.try_recv() {
                 Ok(j) => Some(j),
                 Err(mpsc::error::TryRecvError::Empty) => {
@@ -392,22 +397,31 @@ pub async fn run_server(cfg: EngineConfig) -> Result<(), Box<dyn std::error::Err
                         mlx::clear_cache();
                         release_heap_memory();
                         expert_slots_worker.store(0, Ordering::Relaxed);
+                        idle_ladder.reset();
                         last_idle_check = Instant::now();
-                    } else if last_idle_check.elapsed() >= Duration::from_secs(5) {
+                    } else if last_idle_check.elapsed() >= Duration::from_secs(2) {
                         last_idle_check = Instant::now();
                         let sample = MemorySample::sample_macos();
                         let level = monitor.evaluate(sample, Instant::now());
-                        if level > PressureLevel::Normal {
-                            mlx::clear_cache();
-                            prefix_cache.evict_ram();
-                            if let Some(m) = model.as_mut() {
-                                if worker_cfg.pinned_expert_slots.is_none()
-                                    && m.current_expert_slots() > MIN_EXPERT_SLOTS
-                                {
-                                    let halved = (m.current_expert_slots() / 2).max(MIN_EXPERT_SLOTS);
-                                    let _ = m.resize_experts(halved);
-                                    expert_slots_worker.store(m.current_expert_slots(), Ordering::Relaxed);
-                                }
+                        if level == PressureLevel::Normal {
+                            idle_ladder.reset();
+                        } else if let Some(m) = model.as_mut() {
+                            if apply_relief(
+                                &mut idle_ladder,
+                                level,
+                                m,
+                                &mut prefix_cache,
+                                worker_cfg.pinned_expert_slots.is_some(),
+                                &expert_slots_worker,
+                            ) {
+                                // Sustained Hard pressure while idle even at MIN_EXPERT_SLOTS:
+                                // release the model and reload automatically on the next request.
+                                prefix_cache.evict_ram();
+                                model = None;
+                                mlx::clear_cache();
+                                release_heap_memory();
+                                expert_slots_worker.store(0, Ordering::Relaxed);
+                                idle_ladder.reset();
                             }
                         }
                     }
@@ -417,8 +431,14 @@ pub async fn run_server(cfg: EngineConfig) -> Result<(), Box<dyn std::error::Err
             };
 
             let Some(job) = maybe_job else { continue };
+            idle_ladder.reset();
             if model.is_none() {
-                match Qwen4Model::load(&worker_cfg.model_dir, initial_slots) {
+                let reload_slots = initial_expert_slots(
+                    MemorySample::sample_macos(),
+                    256,
+                    worker_cfg.pinned_expert_slots,
+                );
+                match Qwen4Model::load(&worker_cfg.model_dir, reload_slots) {
                     Ok(m) => {
                         expert_slots_worker.store(m.current_expert_slots(), Ordering::Relaxed);
                         model = Some(m);
@@ -605,9 +625,15 @@ fn handle_job(
         vec![(&prompt_tokens[cached_len..], true, false)]
     };
 
+    let multi_turn_chat = job.req.messages.len() >= 3;
     let mut processed = 0usize;
-    let mut pending_ssd_snapshot: Option<crate::kv_cache::ModelCache> = None;
-    let prefill_chunk = if model.current_expert_slots() >= 128 {
+    let mut should_persist_ssd = false;
+    // Larger prefill chunks amortize expert reloads when running below full residency.
+    let prefill_chunk = if model.current_expert_slots() < model.config.num_experts
+        && sample.available_bytes >= 6 * GIB
+    {
+        2048
+    } else if model.current_expert_slots() >= 128 || sample.available_bytes >= 4 * GIB {
         1024
     } else {
         PREFILL_CHUNK_SIZE
@@ -683,10 +709,11 @@ fn handle_job(
         }
         if snapshot_after {
             let snap = cache.clone();
-            if recomputed_tokens >= SSD_PERSIST_MIN_NEW_TOKENS
-                || (cached_len == 0 && snap.tokens.len() >= 1024)
+            if multi_turn_chat
+                && (recomputed_tokens >= SSD_PERSIST_MIN_NEW_TOKENS
+                    || (cached_len == 0 && snap.tokens.len() >= SSD_PERSIST_MIN_NEW_TOKENS))
             {
-                pending_ssd_snapshot = Some(snap.clone());
+                should_persist_ssd = true;
             }
             prefix_cache.insert_with_policy(snap, false);
         }
@@ -699,10 +726,11 @@ fn handle_job(
     // Also save full prompt snapshot when there was no earlier boundary.
     if stable_boundary.is_none() {
         let snap = cache.clone();
-        if recomputed_tokens >= SSD_PERSIST_MIN_NEW_TOKENS
-            || (cached_len == 0 && snap.tokens.len() >= 1024)
+        if multi_turn_chat
+            && (recomputed_tokens >= SSD_PERSIST_MIN_NEW_TOKENS
+                || (cached_len == 0 && snap.tokens.len() >= SSD_PERSIST_MIN_NEW_TOKENS))
         {
-            pending_ssd_snapshot = Some(snap.clone());
+            should_persist_ssd = true;
         }
         prefix_cache.insert_with_policy(snap, false);
     }
@@ -868,9 +896,11 @@ fn handle_job(
     });
 
     // Persist large prefix snapshots to SSD after the client already received `[DONE]`
-    // so multi-hundred-MB disk writes never delay time-to-first-token or decode completion.
-    if let Some(snap) = pending_ssd_snapshot {
-        prefix_cache.persist_to_ssd(&snap);
+    // and only under Normal memory pressure, so disk writes never delay responses or worsen pressure.
+    if should_persist_ssd
+        && monitor.evaluate(MemorySample::sample_macos(), Instant::now()) == PressureLevel::Normal
+    {
+        prefix_cache.persist_latest_to_ssd();
     }
 }
 

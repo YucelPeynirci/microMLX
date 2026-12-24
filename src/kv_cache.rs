@@ -193,14 +193,25 @@ impl PrefixCache {
         if cache.tokens.is_empty() {
             return;
         }
-        // Deduplicate by token prefix.
-        self.ram.retain(|e| e.tokens != cache.tokens);
+        // Deduplicate exact matches AND replace superseded shorter prefixes of the same
+        // growing conversation so RAM never holds multiple dead copies of one chat.
+        self.ram.retain(|e| {
+            e.tokens != cache.tokens
+                && !(cache.tokens.len() > e.tokens.len() && cache.tokens.starts_with(&e.tokens))
+        });
         if persist_ssd {
             self.persist_to_ssd(&cache);
         }
         self.ram.push_front(cache);
         while self.ram.len() > self.max_ram_entries {
             self.ram.pop_back();
+        }
+    }
+
+    /// Persist the most recently inserted RAM snapshot to SSD (avoids cloning during decode).
+    pub fn persist_latest_to_ssd(&self) {
+        if let Some(latest) = self.ram.front() {
+            self.persist_to_ssd(latest);
         }
     }
 
@@ -525,5 +536,25 @@ mod tests {
             .count();
         assert_eq!(ssd_count_after, 1, "explicit persist must write .kv file");
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn ram_prefix_cache_replaces_superseded_prefixes_of_same_chat() {
+        let mut pc = PrefixCache::new(None, 0);
+        let turn1: Vec<i32> = (1..=40).collect();
+        let turn2: Vec<i32> = (1..=80).collect();
+        let other_tab: Vec<i32> = (1000..=1040).collect();
+
+        pc.insert_with_policy(make_dummy_cache(turn1), false);
+        pc.insert_with_policy(make_dummy_cache(other_tab.clone()), false);
+        pc.insert_with_policy(make_dummy_cache(turn2.clone()), false);
+
+        assert_eq!(pc.ram.len(), 2, "superseded turn1 prefix should be replaced in RAM");
+        let mut q1 = turn2;
+        q1.push(999);
+        assert_eq!(pc.lookup(&q1).unwrap().seq_len(), 80);
+        let mut q2 = other_tab;
+        q2.push(9999);
+        assert_eq!(pc.lookup(&q2).unwrap().seq_len(), 41);
     }
 }

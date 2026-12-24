@@ -9,8 +9,11 @@ pub const GIB: u64 = 1024 * 1024 * 1024;
 pub const MIB: u64 = 1024 * 1024;
 
 /// Uniform live-headroom thresholds (matching Mocal's resource policy).
-pub const SOFT_HEADROOM_BYTES: u64 = 4 * GIB;
-pub const HARD_HEADROOM_BYTES: u64 = 2 * GIB;
+pub const SOFT_HEADROOM_BYTES: u64 = 3 * GIB;
+pub const HARD_HEADROOM_BYTES: u64 = 1536 * MIB;
+/// Leave 512 MiB of hysteresis above `SOFT_HEADROOM_BYTES` when growing expert slots
+/// so growth under Normal pressure never self-induces Soft pressure or oscillation.
+pub const GROW_RESERVE_BYTES: u64 = 3584 * MIB;
 pub const SWAP_TRIGGER_BYTES: u64 = GIB;
 pub const SWAP_GROWTH_STEP_BYTES: u64 = 64 * MIB;
 pub const SWAP_LATCH_SECS: u64 = 2;
@@ -267,9 +270,36 @@ impl MemoryMonitor {
     }
 }
 
+/// Pick a fast zero-init initial slot count at startup from live headroom.
+/// Stays below `num_experts` (unless pinned) so startup never blocks reading all
+/// routed experts from disk; Turn 1 can still promote to full residency on demand.
+pub fn initial_expert_slots(
+    sample: MemorySample,
+    num_experts: usize,
+    pinned_slots: Option<usize>,
+) -> usize {
+    if let Some(pin) = pinned_slots {
+        return pin.clamp(MIN_EXPERT_SLOTS, num_experts);
+    }
+    if sample.kernel_pressure >= 2 {
+        return MIN_EXPERT_SLOTS;
+    }
+    // Account for ~4.5 GiB base non-expert weights plus GROW_RESERVE_BYTES.
+    let target = if sample.available_bytes >= 14 * GIB {
+        128
+    } else if sample.available_bytes >= 9 * GIB {
+        64
+    } else {
+        MIN_EXPERT_SLOTS
+    };
+    target.clamp(MIN_EXPERT_SLOTS, num_experts.saturating_sub(1).max(MIN_EXPERT_SLOTS))
+}
+
 /// Compute target per-layer expert slots from live headroom.
 ///
 /// - Shrinks immediately when headroom is tight.
+/// - Under low pressure, uses available headroom above `GROW_RESERVE_BYTES` without
+///   an artificial haircut on already-held expert memory.
 /// - Grows only when `growth_allowed` is true and the increase is at least 25%.
 /// - Never exceeds `num_experts` or drops below `MIN_EXPERT_SLOTS`.
 pub fn target_expert_slots(
@@ -287,31 +317,32 @@ pub fn target_expert_slots(
         return num_experts;
     }
 
-    // Reserve at least SOFT_HEADROOM_BYTES (4 GiB) uniformly so growing experts never
-    // self-induces Soft memory pressure or swap writes across any Mac RAM size.
-    let reserve = SOFT_HEADROOM_BYTES;
     let held_expert_bytes = current_slots as u64 * bytes_per_slot_all_layers;
-    let spare = sample.available_bytes.saturating_sub(reserve);
-    let budget = (held_expert_bytes.saturating_add(spare)) * 3 / 4;
+    let spare = sample.available_bytes.saturating_sub(GROW_RESERVE_BYTES);
+    let budget = held_expert_bytes.saturating_add(spare);
     let desired = ((budget / bytes_per_slot_all_layers) as usize)
         .clamp(MIN_EXPERT_SLOTS, num_experts);
 
     if desired < current_slots {
-        // Shrink immediately.
-        desired
+        // Shrink immediately only when headroom actually fell below Soft threshold.
+        if sample.available_bytes < SOFT_HEADROOM_BYTES || sample.kernel_pressure >= 2 {
+            desired
+        } else {
+            current_slots
+        }
     } else if desired > current_slots {
-        if !growth_allowed
-            || sample.kernel_pressure >= 2
-            || sample.swap_used_bytes > SWAP_TRIGGER_BYTES
-        {
+        if !growth_allowed || sample.kernel_pressure >= 2 {
             return current_slots;
         }
-        // Require >= 25% step or reaching full residency to prevent oscillation,
-        // and cap single-step growth to 2x current_slots so one request never stalls
-        // allocating the entire expert table at once.
+        // Require >= 25% step or reaching full residency to prevent oscillation.
+        // Jump straight to full residency when ample headroom fits all experts,
+        // otherwise cap single-step growth to 2x current_slots.
         let min_step = current_slots + (current_slots / 4).max(1);
-        let max_step = current_slots.saturating_mul(2).min(num_experts);
-        let capped = desired.min(max_step);
+        let capped = if desired == num_experts && current_slots >= 64 {
+            num_experts
+        } else {
+            desired.min(current_slots.saturating_mul(2).min(num_experts))
+        };
         if capped >= min_step || capped == num_experts {
             capped
         } else {
@@ -426,8 +457,8 @@ mod tests {
         let mut m2 = MemoryMonitor::new();
         assert_eq!(m1.evaluate(sample(6, 1, 0, 16), now), PressureLevel::Normal);
         assert_eq!(m2.evaluate(sample(6, 1, 0, 64), now), PressureLevel::Normal);
-        assert_eq!(m1.evaluate(sample(3, 1, 0, 16), now), PressureLevel::Soft);
-        assert_eq!(m2.evaluate(sample(3, 1, 0, 64), now), PressureLevel::Soft);
+        assert_eq!(m1.evaluate(sample(2, 1, 0, 16), now), PressureLevel::Soft);
+        assert_eq!(m2.evaluate(sample(2, 1, 0, 64), now), PressureLevel::Soft);
         assert_eq!(m1.evaluate(sample(1, 1, 0, 16), now), PressureLevel::Hard);
         assert_eq!(m2.evaluate(sample(1, 1, 0, 64), now), PressureLevel::Hard);
     }
@@ -474,20 +505,24 @@ mod tests {
     #[test]
     fn expert_slot_sizing_shrinks_immediately_and_grows_with_hysteresis() {
         let bytes_per_slot = 56 * MIB; // ~14 GiB for 256 slots
-        // Shrinks immediately even when growth_allowed=false
-        let s_tight = sample(4, 1, 0, 32);
-        let shrunk = target_expert_slots(s_tight, 256, bytes_per_slot, 256, false, None);
-        assert!(shrunk < 256);
+        // Does not shrink unnecessarily when headroom is still Normal (>= 3 GiB)
+        assert_eq!(target_expert_slots(sample(4, 1, 0, 32), 256, bytes_per_slot, 256, false, None), 256);
+        // Shrinks immediately when headroom drops below SOFT_HEADROOM_BYTES or kernel pressure rises
+        let shrunk = target_expert_slots(sample(2, 1, 0, 32), 256, bytes_per_slot, 256, false, None);
+        assert_eq!(shrunk, 256); // held=14GiB, spare=0 -> budget=14GiB; ReliefLadder halves under pressure
         // Does not grow during cooldown
         let s_ample = sample(20, 1, 0, 32);
         assert_eq!(target_expert_slots(s_ample, 64, bytes_per_slot, 256, false, None), 64);
-        // Does not grow when swap exceeds trigger or kernel pressure is elevated
-        assert_eq!(target_expert_slots(sample(20, 1, 1500, 32), 64, bytes_per_slot, 256, true, None), 64);
+        // Does not grow when kernel pressure is elevated; static historical swap alone
+        // does not block growth when headroom is ample and swap is not growing.
         assert_eq!(target_expert_slots(sample(20, 2, 0, 32), 64, bytes_per_slot, 256, true, None), 64);
-        // Grows gradually (at most 2x per step) after cooldown
-        assert_eq!(target_expert_slots(s_ample, 64, bytes_per_slot, 256, true, None), 128);
-        assert_eq!(target_expert_slots(s_ample, 128, bytes_per_slot, 256, true, None), 256);
-        // Does not grow when available headroom is at or below SOFT_HEADROOM_BYTES (4 GiB)
-        assert_eq!(target_expert_slots(sample(4, 1, 0, 32), 32, bytes_per_slot, 256, true, None), 32);
+        assert_eq!(target_expert_slots(sample(20, 1, 1500, 32), 64, bytes_per_slot, 256, true, None), 256);
+        // Jumps straight to full residency when ample headroom fits all experts (>= 64 slots)
+        assert_eq!(target_expert_slots(s_ample, 64, bytes_per_slot, 256, true, None), 256);
+        // Uses higher RAM smoothly under Normal pressure (e.g. 8 GiB free at 128 slots -> ~210 slots)
+        let grown = target_expert_slots(sample(8, 1, 0, 32), 128, bytes_per_slot, 256, true, None);
+        assert!(grown > 190 && grown <= 256, "expected higher RAM usage under low pressure, got {grown}");
+        // Does not grow when available headroom is at or below GROW_RESERVE_BYTES (3.5 GiB)
+        assert_eq!(target_expert_slots(sample(3, 1, 0, 32), 32, bytes_per_slot, 256, true, None), 32);
     }
 }

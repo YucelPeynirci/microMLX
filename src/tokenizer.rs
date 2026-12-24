@@ -5,8 +5,7 @@ use base64::Engine as _;
 use fancy_regex::Regex;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
-use std::fs::File;
-use std::io::{self, BufRead, BufReader};
+use std::io;
 use std::path::Path;
 
 #[derive(Deserialize)]
@@ -52,9 +51,8 @@ impl Tokenizer {
         let mut decoder: Vec<Vec<u8>> = Vec::with_capacity(256_000);
 
         let b64 = base64::engine::general_purpose::STANDARD;
-        let file = File::open(model_dir.join("tiktoken.model"))?;
-        for line in BufReader::new(file).lines() {
-            let line = line?;
+        let tiktoken_text = std::fs::read_to_string(model_dir.join("tiktoken.model"))?;
+        for line in tiktoken_text.lines() {
             let line = line.trim();
             if line.is_empty() {
                 continue;

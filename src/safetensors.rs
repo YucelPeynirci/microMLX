@@ -206,6 +206,18 @@ impl SafetensorsStore {
         Ok(Array::from_bytes(&buf, &meta.shape, meta.dtype))
     }
 
+    /// Zero-copy view of a single row along axis 0 when the shard is memory-mapped.
+    #[inline]
+    pub fn row_slice(&self, name: &str, row: usize) -> Option<&[u8]> {
+        let meta = self.tensors.get(name)?;
+        let m = self.maps.get(meta.shard_idx)?.as_ref()?;
+        let total_rows = meta.shape[0] as usize;
+        let row_bytes = meta.nbytes / total_rows;
+        let start = meta.file_offset as usize + row * row_bytes;
+        let end = start + row_bytes;
+        m.as_slice().get(start..end)
+    }
+
     /// Read a single row along axis 0 into a pre-allocated buffer.
     pub fn read_row_into(&self, name: &str, row: usize, dst: &mut [u8]) -> io::Result<()> {
         let meta = self.tensors.get(name).ok_or_else(|| {
