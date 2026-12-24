@@ -18,6 +18,10 @@ pub const SWAP_LATCH_SECS: u64 = 2;
 pub const MIN_EXPERT_SLOTS: usize = 32;
 pub const GROW_COOLDOWN_SECS: u64 = 30;
 pub const RELIEF_THROTTLE_MS: u64 = 250;
+/// Under Soft pressure, allow macOS kernel VM pressure telemetry to settle after
+/// a relief step (especially Metal cache flush) before evicting RAM prefix cache
+/// or halving expert slots.
+pub const SOFT_ESCALATION_SETTLE_MS: u64 = 2000;
 pub const HARD_ABORT_READINGS: u32 = 3;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -343,7 +347,8 @@ impl ReliefLadder {
         self.consecutive_hard_exhausted = 0;
     }
 
-    /// Evaluate at most once per `RELIEF_THROTTLE_MS` during generation.
+    /// Evaluate at most once per `RELIEF_THROTTLE_MS` (or `SOFT_ESCALATION_SETTLE_MS`
+    /// between Soft escalation steps so macOS VM pressure can settle after a cache flush).
     pub fn step(
         &mut self,
         level: PressureLevel,
@@ -351,8 +356,13 @@ impl ReliefLadder {
         experts_pinned: bool,
         now: Instant,
     ) -> ReliefAction {
+        let min_interval = if level == PressureLevel::Soft && self.cache_flushed {
+            Duration::from_millis(SOFT_ESCALATION_SETTLE_MS)
+        } else {
+            Duration::from_millis(RELIEF_THROTTLE_MS)
+        };
         if let Some(prev) = self.last_check {
-            if now.saturating_duration_since(prev) < Duration::from_millis(RELIEF_THROTTLE_MS) {
+            if now.saturating_duration_since(prev) < min_interval {
                 return ReliefAction::None;
             }
         }
@@ -437,17 +447,20 @@ mod tests {
         let mut ladder = ReliefLadder::new();
         let t0 = Instant::now();
         assert_eq!(ladder.step(PressureLevel::Soft, 128, false, t0), ReliefAction::CacheFlush);
-        // Throttled within 250ms
-        assert_eq!(ladder.step(PressureLevel::Soft, 128, false, t0 + Duration::from_millis(100)), ReliefAction::None);
-        assert_eq!(ladder.step(PressureLevel::Soft, 128, false, t0 + Duration::from_millis(300)), ReliefAction::EvictRamPrefixCache);
-        assert_eq!(ladder.step(PressureLevel::Soft, 128, false, t0 + Duration::from_millis(600)), ReliefAction::HalveExperts);
-        assert_eq!(ladder.step(PressureLevel::Soft, 64, false, t0 + Duration::from_millis(900)), ReliefAction::HalveExperts);
+        // Soft pressure waits for settle window after CacheFlush so transient Metal spikes
+        // do not immediately evict RAM prefix cache or collapse expert slots.
+        assert_eq!(ladder.step(PressureLevel::Soft, 128, false, t0 + Duration::from_millis(300)), ReliefAction::None);
+        assert_eq!(ladder.step(PressureLevel::Soft, 128, false, t0 + Duration::from_millis(1500)), ReliefAction::None);
+        assert_eq!(ladder.step(PressureLevel::Soft, 128, false, t0 + Duration::from_millis(2100)), ReliefAction::EvictRamPrefixCache);
+        assert_eq!(ladder.step(PressureLevel::Soft, 128, false, t0 + Duration::from_millis(3000)), ReliefAction::None);
+        assert_eq!(ladder.step(PressureLevel::Soft, 128, false, t0 + Duration::from_millis(4200)), ReliefAction::HalveExperts);
+        assert_eq!(ladder.step(PressureLevel::Soft, 64, false, t0 + Duration::from_millis(6300)), ReliefAction::HalveExperts);
         // At floor (32), Soft does not abort
-        assert_eq!(ladder.step(PressureLevel::Soft, 32, false, t0 + Duration::from_millis(1200)), ReliefAction::None);
-        // Persistent Hard aborts only on 3rd consecutive reading
-        assert_eq!(ladder.step(PressureLevel::Hard, 32, false, t0 + Duration::from_millis(1500)), ReliefAction::None);
-        assert_eq!(ladder.step(PressureLevel::Hard, 32, false, t0 + Duration::from_millis(1800)), ReliefAction::None);
-        assert_eq!(ladder.step(PressureLevel::Hard, 32, false, t0 + Duration::from_millis(2100)), ReliefAction::AbortOverloaded);
+        assert_eq!(ladder.step(PressureLevel::Soft, 32, false, t0 + Duration::from_millis(8400)), ReliefAction::None);
+        // Persistent Hard still escalates on the fast 250ms cadence and aborts on 3rd reading
+        assert_eq!(ladder.step(PressureLevel::Hard, 32, false, t0 + Duration::from_millis(8700)), ReliefAction::None);
+        assert_eq!(ladder.step(PressureLevel::Hard, 32, false, t0 + Duration::from_millis(9000)), ReliefAction::None);
+        assert_eq!(ladder.step(PressureLevel::Hard, 32, false, t0 + Duration::from_millis(9300)), ReliefAction::AbortOverloaded);
     }
 
     #[test]

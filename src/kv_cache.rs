@@ -139,7 +139,7 @@ impl PrefixCache {
         }
         Self {
             ram: VecDeque::new(),
-            max_ram_entries: 2,
+            max_ram_entries: 4,
             ssd_dir,
             ssd_max_bytes: ssd_max_gb.saturating_mul(1024 * 1024 * 1024),
         }
@@ -182,21 +182,33 @@ impl PrefixCache {
         None
     }
 
-    /// Store a prefix snapshot in RAM (and optionally SSD if `ssd_max_bytes > 0`).
+    /// Store a prefix snapshot in RAM and optionally persist to SSD.
     pub fn insert(&mut self, cache: ModelCache) {
+        self.insert_with_policy(cache, true);
+    }
+
+    /// Store a prefix snapshot in RAM, persisting to SSD only when `persist_ssd` is true.
+    pub fn insert_with_policy(&mut self, cache: ModelCache, persist_ssd: bool) {
         if cache.tokens.is_empty() {
             return;
         }
         // Deduplicate by token prefix.
         self.ram.retain(|e| e.tokens != cache.tokens);
-        if let Some(ref dir) = self.ssd_dir {
-            if self.ssd_max_bytes > 0 && cache.tokens.len() >= 32 {
-                let _ = save_ssd_prefix(dir, &cache, self.ssd_max_bytes);
-            }
+        if persist_ssd {
+            self.persist_to_ssd(&cache);
         }
         self.ram.push_front(cache);
         while self.ram.len() > self.max_ram_entries {
             self.ram.pop_back();
+        }
+    }
+
+    /// Persist a snapshot to SSD if configured and long enough.
+    pub fn persist_to_ssd(&self, cache: &ModelCache) {
+        if let Some(ref dir) = self.ssd_dir {
+            if self.ssd_max_bytes > 0 && cache.tokens.len() >= 32 {
+                let _ = save_ssd_prefix(dir, cache, self.ssd_max_bytes);
+            }
         }
     }
 }
@@ -258,6 +270,9 @@ const SSD_MAGIC: &[u8; 8] = b"MMLXKV01";
 fn save_ssd_prefix(dir: &Path, cache: &ModelCache, max_bytes: u64) -> io::Result<()> {
     let hash = fnv1a_tokens(&cache.tokens);
     let path = dir.join(format!("{:016x}_{}.kv", hash, cache.tokens.len()));
+    if path.exists() {
+        return Ok(());
+    }
     let tmp = dir.join(format!("{:016x}_{}.tmp", hash, cache.tokens.len()));
     let mut f = io::BufWriter::new(File::create(&tmp)?);
     f.write_all(SSD_MAGIC)?;
@@ -480,6 +495,34 @@ mod tests {
         enforce_ssd_limit(&dir, 250);
         assert!(!p1.exists());
         assert!(p2.exists());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn ram_only_insert_skips_ssd_until_explicit_persist() {
+        let dir = std::env::temp_dir().join(format!("mmlx_kv_ram_only_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let mut pc = PrefixCache::new(Some(dir.clone()), 1);
+
+        let prefix: Vec<i32> = (1..=48).collect();
+        let cache = make_dummy_cache(prefix.clone());
+        pc.insert_with_policy(cache.clone(), false);
+
+        let mut query = prefix.clone();
+        query.push(999);
+        assert!(pc.lookup(&query).is_some());
+        let ssd_count = fs::read_dir(dir.join("chunks"))
+            .unwrap()
+            .flatten()
+            .count();
+        assert_eq!(ssd_count, 0, "RAM-only insert must not write to SSD");
+
+        pc.persist_to_ssd(&cache);
+        let ssd_count_after = fs::read_dir(dir.join("chunks"))
+            .unwrap()
+            .flatten()
+            .count();
+        assert_eq!(ssd_count_after, 1, "explicit persist must write .kv file");
         let _ = fs::remove_dir_all(&dir);
     }
 }

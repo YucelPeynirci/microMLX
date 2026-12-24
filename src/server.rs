@@ -28,6 +28,10 @@ use tokio::sync::{mpsc, oneshot};
 use tokio_stream::wrappers::ReceiverStream;
 
 const PREFILL_CHUNK_SIZE: usize = 512;
+const METAL_CACHE_LIMIT_BYTES: usize = 1024 * 1024 * 1024;
+/// Persist prefix snapshots to SSD only after substantial new prefill work,
+/// avoiding multi-gigabyte synchronous disk writes on every small incremental turn.
+const SSD_PERSIST_MIN_NEW_TOKENS: usize = 2048;
 const TOOL_CALL_OPEN_TAG: &str = "<tool_call>";
 
 static PRNG_STATE: AtomicU64 = AtomicU64::new(0x9E37_79B9_7F4A_7C15);
@@ -277,6 +281,9 @@ pub async fn run_server(cfg: EngineConfig) -> Result<(), Box<dyn std::error::Err
 
     let worker_cfg = cfg.clone();
     std::thread::spawn(move || {
+        // Bound MLX's idle Metal buffer cache so freed intermediates do not bloat
+        // unified memory and trigger false macOS Soft memory pressure.
+        mlx::set_cache_limit(METAL_CACHE_LIMIT_BYTES);
         let initial_slots = worker_cfg
             .pinned_expert_slots
             .unwrap_or(MIN_EXPERT_SLOTS);
@@ -438,6 +445,9 @@ fn handle_job(
     expert_slots_atomic: &AtomicUsize,
     job: WorkerJob,
 ) {
+    if job.cancelled.load(Ordering::Relaxed) {
+        return;
+    }
     let now = Instant::now();
     let sample = MemorySample::sample_macos();
     let level = monitor.evaluate(sample, now);
@@ -531,6 +541,7 @@ fn handle_job(
     };
 
     let mut processed = 0usize;
+    let mut pending_ssd_snapshot: Option<crate::kv_cache::ModelCache> = None;
     let prefill_chunk = if model.current_expert_slots() >= 128 {
         1024
     } else {
@@ -598,7 +609,13 @@ fn handle_job(
             }
         }
         if snapshot_after {
-            prefix_cache.insert(cache.clone());
+            let snap = cache.clone();
+            if recomputed_tokens >= SSD_PERSIST_MIN_NEW_TOKENS
+                || (cached_len == 0 && snap.tokens.len() >= 1024)
+            {
+                pending_ssd_snapshot = Some(snap.clone());
+            }
+            prefix_cache.insert_with_policy(snap, false);
         }
     }
     if processed >= 1024 {
@@ -608,7 +625,13 @@ fn handle_job(
 
     // Also save full prompt snapshot when there was no earlier boundary.
     if stable_boundary.is_none() {
-        prefix_cache.insert(cache.clone());
+        let snap = cache.clone();
+        if recomputed_tokens >= SSD_PERSIST_MIN_NEW_TOKENS
+            || (cached_len == 0 && snap.tokens.len() >= 1024)
+        {
+            pending_ssd_snapshot = Some(snap.clone());
+        }
+        prefix_cache.insert_with_policy(snap, false);
     }
 
     // Decode loop.
@@ -769,6 +792,12 @@ fn handle_job(
         clean_content,
         tool_calls,
     });
+
+    // Persist large prefix snapshots to SSD after the client already received `[DONE]`
+    // so multi-hundred-MB disk writes never delay time-to-first-token or decode completion.
+    if let Some(snap) = pending_ssd_snapshot {
+        prefix_cache.persist_to_ssd(&snap);
+    }
 }
 
 /// Returns true if persistent Hard pressure requires aborting the turn with retryable 503.
@@ -937,24 +966,28 @@ async fn chat_completions_handler(
             .into_response();
     }
 
-    // Wait for admission decision before committing 200 OK SSE headers so Hard pressure
-    // returns a proper HTTP 503 with Retry-After even for streaming requests.
-    match rx.recv().await {
-        Some(StreamItem::Admitted) => {}
-        Some(StreamItem::Overloaded(msg)) => return overloaded_response(msg),
-        Some(StreamItem::Error(msg)) => {
-            return (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                Json(serde_json::json!({"error": {"message": msg}})),
-            )
-                .into_response();
-        }
-        _ => {
-            return (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                Json(serde_json::json!({"error": {"message": "engine closed before admission"}})),
-            )
-                .into_response();
+    // Briefly wait for an immediate admission/rejection decision when the worker is idle
+    // so Hard pressure returns HTTP 503 with Retry-After. If the request is queued behind
+    // an active turn, commit 200 OK SSE headers promptly so keepalive frames prevent
+    // downstream client/proxy header timeouts while waiting in queue.
+    if let Ok(first) = tokio::time::timeout(Duration::from_millis(250), rx.recv()).await {
+        match first {
+            Some(StreamItem::Admitted) => {}
+            Some(StreamItem::Overloaded(msg)) => return overloaded_response(msg),
+            Some(StreamItem::Error(msg)) => {
+                return (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    Json(serde_json::json!({"error": {"message": msg}})),
+                )
+                    .into_response();
+            }
+            _ => {
+                return (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    Json(serde_json::json!({"error": {"message": "engine closed before admission"}})),
+                )
+                    .into_response();
+            }
         }
     }
 
