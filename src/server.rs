@@ -241,6 +241,23 @@ fn should_enable_thinking(req: &ChatCompletionRequest) -> bool {
     }
 }
 
+/// Bound thinking tokens by `reasoning_effort` and `max_new` so runaway `<think>`
+/// loops cannot exhaust the output budget and return an empty `finish_reason=length`.
+pub(crate) fn thinking_token_budget(req: &ChatCompletionRequest, max_new: usize) -> Option<usize> {
+    if !should_enable_thinking(req) {
+        return Some(0);
+    }
+    if max_new <= 64 {
+        return Some(max_new / 2);
+    }
+    let cap = match req.reasoning_effort.as_deref() {
+        Some("low") => 1024usize.min(max_new / 2),
+        Some("medium") => 3072usize.min((max_new * 2) / 3),
+        _ => 6144usize.min((max_new * 3) / 4),
+    };
+    Some(cap.max(64).min(max_new.saturating_sub(32)))
+}
+
 fn next_rand_unit_f32() -> f32 {
     let nanos = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -628,12 +645,18 @@ fn handle_job(
     let multi_turn_chat = job.req.messages.len() >= 3;
     let mut processed = 0usize;
     let mut should_persist_ssd = false;
-    // Larger prefill chunks amortize expert reloads when running below full residency.
-    let prefill_chunk = if model.current_expert_slots() < model.config.num_experts
-        && sample.available_bytes >= 6 * GIB
-    {
-        2048
-    } else if model.current_expert_slots() >= 128 || sample.available_bytes >= 4 * GIB {
+    // Larger prefill chunks amortize expert reloads when running below full residency
+    // (each chunk loads each needed expert at most once per layer, so 2048-4096 cuts
+    // low-memory expert I/O and GPU-sync stalls by 2-4x with minimal activation RAM).
+    let prefill_chunk = if model.current_expert_slots() < model.config.num_experts {
+        if sample.available_bytes >= 5 * GIB {
+            4096
+        } else if sample.available_bytes >= 2 * GIB {
+            2048
+        } else {
+            1024
+        }
+    } else if sample.available_bytes >= 4 * GIB {
         1024
     } else {
         PREFILL_CHUNK_SIZE
@@ -749,6 +772,8 @@ fn handle_job(
     let decode_start = Instant::now();
     let mut completion_tokens = 0usize;
     let mut in_think = enable_thinking;
+    let think_budget = thinking_token_budget(&job.req, max_new);
+    let mut think_tokens = 0usize;
     let mut utf8_buf: Vec<u8> = Vec::new();
     let mut full_content = String::new();
     let mut tool_filter = ToolCallStreamFilter::new();
@@ -762,10 +787,18 @@ fn handle_job(
         }
 
         let logits_1d = logits.reshape(&[model.config.vocab_size as i32]);
-        let next_id = sample_token(&logits_1d, temperature, top_p);
+        let mut next_id = sample_token(&logits_1d, temperature, top_p);
         if next_id < 0 || tokenizer.is_eos(next_id as u32) {
             finish_reason = "stop".to_string();
             break;
+        }
+        // Gracefully close `<think>` once the reasoning budget is reached so the model
+        // always has remaining output tokens to emit its visible answer or tool call.
+        if in_think
+            && next_id as u32 != tokenizer.think_end_id
+            && think_budget.is_some_and(|cap| think_tokens >= cap)
+        {
+            next_id = tokenizer.think_end_id as i32;
         }
         completion_tokens += 1;
 
@@ -775,6 +808,9 @@ fn handle_job(
         } else if next_u32 == tokenizer.think_start_id {
             in_think = true;
         } else {
+            if in_think {
+                think_tokens += 1;
+            }
             utf8_buf.extend_from_slice(&tokenizer.decode_token_bytes(next_u32));
             if let Some(piece) = drain_utf8_buf(&mut utf8_buf) {
                 if in_think {
@@ -925,7 +961,13 @@ fn apply_relief(
             false
         }
         ReliefAction::EvictRamPrefixCache => {
-            prefix_cache.evict_ram();
+            if level == PressureLevel::Hard {
+                prefix_cache.evict_ram();
+            } else {
+                // Under Soft pressure, drop stale secondary entries but keep the active
+                // conversation's latest prefix snapshot warm to avoid costly cold re-prefills.
+                prefix_cache.trim_ram_to_latest();
+            }
             mlx::clear_cache();
             false
         }
@@ -1276,9 +1318,17 @@ mod tests {
             enable_thinking: None,
         };
         assert!(!should_enable_thinking(&base));
-        let mut forced = base;
+        assert_eq!(thinking_token_budget(&base, 4096), Some(0));
+        let mut low = base;
+        low.reasoning_effort = Some("low".into());
+        assert_eq!(thinking_token_budget(&low, 16384), Some(1024));
+        low.reasoning_effort = Some("medium".into());
+        assert_eq!(thinking_token_budget(&low, 16384), Some(3072));
+        let mut forced = low;
         forced.enable_thinking = Some(true);
+        forced.reasoning_effort = Some("high".into());
         assert!(should_enable_thinking(&forced));
+        assert_eq!(thinking_token_budget(&forced, 16384), Some(6144));
     }
 
     #[test]

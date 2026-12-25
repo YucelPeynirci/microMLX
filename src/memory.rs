@@ -11,9 +11,9 @@ pub const MIB: u64 = 1024 * 1024;
 /// Uniform live-headroom thresholds (matching Mocal's resource policy).
 pub const SOFT_HEADROOM_BYTES: u64 = 3 * GIB;
 pub const HARD_HEADROOM_BYTES: u64 = 1536 * MIB;
-/// Leave 512 MiB of hysteresis above `SOFT_HEADROOM_BYTES` when growing expert slots
+/// Leave 1 GiB of hysteresis above `SOFT_HEADROOM_BYTES` when growing expert slots
 /// so growth under Normal pressure never self-induces Soft pressure or oscillation.
-pub const GROW_RESERVE_BYTES: u64 = 3584 * MIB;
+pub const GROW_RESERVE_BYTES: u64 = 4 * GIB;
 pub const SWAP_TRIGGER_BYTES: u64 = GIB;
 pub const SWAP_GROWTH_STEP_BYTES: u64 = 64 * MIB;
 pub const SWAP_LATCH_SECS: u64 = 2;
@@ -25,6 +25,9 @@ pub const RELIEF_THROTTLE_MS: u64 = 250;
 /// a relief step (especially Metal cache flush) before evicting RAM prefix cache
 /// or halving expert slots.
 pub const SOFT_ESCALATION_SETTLE_MS: u64 = 2000;
+/// After halving expert slots under Soft pressure, wait slightly longer so macOS
+/// VM pressure telemetry reflects the freed multi-GiB pool before halving again.
+pub const SOFT_HALVE_SETTLE_MS: u64 = 4000;
 pub const HARD_ABORT_READINGS: u32 = 3;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -206,9 +209,9 @@ fn sample_phys_footprint_bytes() -> u64 {
     }
 }
 
-/// Evaluates live pressure with swap-growth latching.
+/// Evaluates live pressure with cumulative swap-growth latching.
 pub struct MemoryMonitor {
-    last_swap_bytes: Option<u64>,
+    swap_base_bytes: Option<u64>,
     swap_latch_until: Option<Instant>,
     last_pressure_at: Option<Instant>,
 }
@@ -216,7 +219,7 @@ pub struct MemoryMonitor {
 impl MemoryMonitor {
     pub fn new() -> Self {
         Self {
-            last_swap_bytes: None,
+            swap_base_bytes: None,
             swap_latch_until: None,
             last_pressure_at: None,
         }
@@ -238,15 +241,23 @@ impl MemoryMonitor {
             level = PressureLevel::Soft;
         }
 
-        // Secondary swap-growth policy: > 1 GiB swap and >= 64 MiB growth latches Soft for 2 s.
-        if let Some(prev_swap) = self.last_swap_bytes {
-            if sample.swap_used_bytes > SWAP_TRIGGER_BYTES
-                && sample.swap_used_bytes.saturating_sub(prev_swap) >= SWAP_GROWTH_STEP_BYTES
-            {
-                self.swap_latch_until = Some(now + Duration::from_secs(SWAP_LATCH_SECS));
+        // Secondary swap-growth policy: > 1 GiB swap and >= 64 MiB cumulative growth
+        // latches Soft for 2 s (catching gradual multi-step swap creep while ignoring
+        // static historical swap that is not growing).
+        match self.swap_base_bytes {
+            None => self.swap_base_bytes = Some(sample.swap_used_bytes),
+            Some(base) if sample.swap_used_bytes < base => {
+                self.swap_base_bytes = Some(sample.swap_used_bytes);
+            }
+            Some(base) => {
+                if sample.swap_used_bytes > SWAP_TRIGGER_BYTES
+                    && sample.swap_used_bytes.saturating_sub(base) >= SWAP_GROWTH_STEP_BYTES
+                {
+                    self.swap_latch_until = Some(now + Duration::from_secs(SWAP_LATCH_SECS));
+                    self.swap_base_bytes = Some(sample.swap_used_bytes);
+                }
             }
         }
-        self.last_swap_bytes = Some(sample.swap_used_bytes);
 
         if let Some(until) = self.swap_latch_until {
             if now < until && level < PressureLevel::Soft {
@@ -367,6 +378,7 @@ pub struct ReliefLadder {
     last_check: Option<Instant>,
     cache_flushed: bool,
     ram_cache_evicted: bool,
+    halved_once: bool,
     consecutive_hard_exhausted: u32,
 }
 
@@ -376,6 +388,7 @@ impl ReliefLadder {
             last_check: None,
             cache_flushed: false,
             ram_cache_evicted: false,
+            halved_once: false,
             consecutive_hard_exhausted: 0,
         }
     }
@@ -383,11 +396,13 @@ impl ReliefLadder {
     pub fn reset(&mut self) {
         self.cache_flushed = false;
         self.ram_cache_evicted = false;
+        self.halved_once = false;
         self.consecutive_hard_exhausted = 0;
     }
 
     /// Evaluate at most once per `RELIEF_THROTTLE_MS` (or `SOFT_ESCALATION_SETTLE_MS`
-    /// between Soft escalation steps so macOS VM pressure can settle after a cache flush).
+    /// / `SOFT_HALVE_SETTLE_MS` between Soft escalation steps so macOS VM pressure
+    /// can settle after a cache flush or expert-slot shrink).
     pub fn step(
         &mut self,
         level: PressureLevel,
@@ -395,7 +410,9 @@ impl ReliefLadder {
         experts_pinned: bool,
         now: Instant,
     ) -> ReliefAction {
-        let min_interval = if level == PressureLevel::Soft && self.cache_flushed {
+        let min_interval = if level == PressureLevel::Soft && self.halved_once {
+            Duration::from_millis(SOFT_HALVE_SETTLE_MS)
+        } else if level == PressureLevel::Soft && self.cache_flushed {
             Duration::from_millis(SOFT_ESCALATION_SETTLE_MS)
         } else {
             Duration::from_millis(RELIEF_THROTTLE_MS)
@@ -421,6 +438,7 @@ impl ReliefLadder {
             return ReliefAction::EvictRamPrefixCache;
         }
         if !experts_pinned && current_expert_slots > MIN_EXPERT_SLOTS {
+            self.halved_once = true;
             return ReliefAction::HalveExperts;
         }
 
@@ -479,6 +497,14 @@ mod tests {
         assert_eq!(m2.evaluate(sample(12, 1, 1170, 32), t0 + Duration::from_millis(1500)), PressureLevel::Soft);
         // Clears after 2s
         assert_eq!(m2.evaluate(sample(12, 1, 1170, 32), t0 + Duration::from_secs(3)), PressureLevel::Normal);
+
+        // Gradual multi-step swap creep (e.g. +20 MiB x 4 = +80 MiB) must also trigger Soft.
+        let mut m3 = MemoryMonitor::new();
+        assert_eq!(m3.evaluate(sample(12, 1, 1100, 32), t0), PressureLevel::Normal);
+        assert_eq!(m3.evaluate(sample(12, 1, 1120, 32), t0 + Duration::from_millis(250)), PressureLevel::Normal);
+        assert_eq!(m3.evaluate(sample(12, 1, 1140, 32), t0 + Duration::from_millis(500)), PressureLevel::Normal);
+        assert_eq!(m3.evaluate(sample(12, 1, 1165, 32), t0 + Duration::from_millis(750)), PressureLevel::Soft);
+        assert!(!m3.growth_allowed(t0 + Duration::from_secs(5)));
     }
 
     #[test]
@@ -493,13 +519,15 @@ mod tests {
         assert_eq!(ladder.step(PressureLevel::Soft, 128, false, t0 + Duration::from_millis(2100)), ReliefAction::EvictRamPrefixCache);
         assert_eq!(ladder.step(PressureLevel::Soft, 128, false, t0 + Duration::from_millis(3000)), ReliefAction::None);
         assert_eq!(ladder.step(PressureLevel::Soft, 128, false, t0 + Duration::from_millis(4200)), ReliefAction::HalveExperts);
-        assert_eq!(ladder.step(PressureLevel::Soft, 64, false, t0 + Duration::from_millis(6300)), ReliefAction::HalveExperts);
+        // After halving experts under Soft pressure, wait SOFT_HALVE_SETTLE_MS (4s) before halving again.
+        assert_eq!(ladder.step(PressureLevel::Soft, 64, false, t0 + Duration::from_millis(6300)), ReliefAction::None);
+        assert_eq!(ladder.step(PressureLevel::Soft, 64, false, t0 + Duration::from_millis(8300)), ReliefAction::HalveExperts);
         // At floor (32), Soft does not abort
-        assert_eq!(ladder.step(PressureLevel::Soft, 32, false, t0 + Duration::from_millis(8400)), ReliefAction::None);
+        assert_eq!(ladder.step(PressureLevel::Soft, 32, false, t0 + Duration::from_millis(12400)), ReliefAction::None);
         // Persistent Hard still escalates on the fast 250ms cadence and aborts on 3rd reading
-        assert_eq!(ladder.step(PressureLevel::Hard, 32, false, t0 + Duration::from_millis(8700)), ReliefAction::None);
-        assert_eq!(ladder.step(PressureLevel::Hard, 32, false, t0 + Duration::from_millis(9000)), ReliefAction::None);
-        assert_eq!(ladder.step(PressureLevel::Hard, 32, false, t0 + Duration::from_millis(9300)), ReliefAction::AbortOverloaded);
+        assert_eq!(ladder.step(PressureLevel::Hard, 32, false, t0 + Duration::from_millis(12700)), ReliefAction::None);
+        assert_eq!(ladder.step(PressureLevel::Hard, 32, false, t0 + Duration::from_millis(13000)), ReliefAction::None);
+        assert_eq!(ladder.step(PressureLevel::Hard, 32, false, t0 + Duration::from_millis(13300)), ReliefAction::AbortOverloaded);
     }
 
     #[test]
@@ -519,10 +547,10 @@ mod tests {
         assert_eq!(target_expert_slots(sample(20, 1, 1500, 32), 64, bytes_per_slot, 256, true, None), 256);
         // Jumps straight to full residency when ample headroom fits all experts (>= 64 slots)
         assert_eq!(target_expert_slots(s_ample, 64, bytes_per_slot, 256, true, None), 256);
-        // Uses higher RAM smoothly under Normal pressure (e.g. 8 GiB free at 128 slots -> ~210 slots)
+        // Uses higher RAM smoothly under Normal pressure (e.g. 8 GiB free at 128 slots -> ~201 slots)
         let grown = target_expert_slots(sample(8, 1, 0, 32), 128, bytes_per_slot, 256, true, None);
         assert!(grown > 190 && grown <= 256, "expected higher RAM usage under low pressure, got {grown}");
-        // Does not grow when available headroom is at or below GROW_RESERVE_BYTES (3.5 GiB)
-        assert_eq!(target_expert_slots(sample(3, 1, 0, 32), 32, bytes_per_slot, 256, true, None), 32);
+        // Does not grow when available headroom is at or below GROW_RESERVE_BYTES (4 GiB)
+        assert_eq!(target_expert_slots(sample(4, 1, 0, 32), 32, bytes_per_slot, 256, true, None), 32);
     }
 }

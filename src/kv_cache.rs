@@ -145,9 +145,18 @@ impl PrefixCache {
         }
     }
 
-    /// Clear in-memory prefix snapshots (called by the relief ladder under memory pressure).
+    /// Clear all in-memory prefix snapshots (called under Hard memory pressure or idle unload).
     pub fn evict_ram(&mut self) {
         self.ram.clear();
+    }
+
+    /// Evict older/secondary RAM prefix snapshots while keeping the single most recent
+    /// active conversation prefix warm (called under Soft pressure so a brief pressure
+    /// blip does not force multi-minute cold re-prefills).
+    pub fn trim_ram_to_latest(&mut self) {
+        while self.ram.len() > 1 {
+            self.ram.pop_back();
+        }
     }
 
     /// Find an exact prefix match in RAM (or on SSD) where `cached.tokens` is a strict prefix
@@ -550,11 +559,18 @@ mod tests {
         pc.insert_with_policy(make_dummy_cache(turn2.clone()), false);
 
         assert_eq!(pc.ram.len(), 2, "superseded turn1 prefix should be replaced in RAM");
-        let mut q1 = turn2;
+        let mut q1 = turn2.clone();
         q1.push(999);
         assert_eq!(pc.lookup(&q1).unwrap().seq_len(), 80);
-        let mut q2 = other_tab;
+        let mut q2 = other_tab.clone();
         q2.push(9999);
         assert_eq!(pc.lookup(&q2).unwrap().seq_len(), 41);
+
+        // Under Soft pressure, trim_ram_to_latest keeps the active conversation warm
+        // while evicting stale secondary tabs.
+        pc.trim_ram_to_latest();
+        assert_eq!(pc.ram.len(), 1);
+        assert_eq!(pc.lookup(&q1).unwrap().seq_len(), 80);
+        assert!(pc.lookup(&q2).is_none());
     }
 }
