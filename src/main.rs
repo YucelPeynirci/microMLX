@@ -20,7 +20,7 @@ fn usage() -> ! {
          Usage: micromlx --model-dir <DIR> [--host 127.0.0.1] [--port 18080]\n\
                          [--ssd-cache-dir <DIR>] [--ssd-max-gb 20]\n\
                          [--expert-slots <N>] [--idle-unload-secs 0] [--vision off|lazy]\n\
-                or: micromlx batch --model-dir <DIR>   (LFM2/Qwen3, JSON lines on stdin)"
+                or: micromlx batch --model-dir <DIR>   (general MLX models, JSON lines on stdin)"
     );
     std::process::exit(2);
 }

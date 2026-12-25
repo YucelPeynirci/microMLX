@@ -273,7 +273,7 @@ pub fn splitmix(state: &mut u64) -> u64 {
 }
 
 /// Greedy when `temp <= 0`, otherwise softmax sampling from the seeded stream.
-fn sample(logits: &[f32], temp: f32, rng: &mut u64) -> i32 {
+pub(crate) fn sample(logits: &[f32], temp: f32, rng: &mut u64) -> i32 {
     let mut best = 0;
     for (i, &x) in logits.iter().enumerate() {
         if x > logits[best] { best = i; }
