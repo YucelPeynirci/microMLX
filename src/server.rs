@@ -208,6 +208,7 @@ enum StreamItem {
     },
     Done {
         prompt_tokens: usize,
+        cached_tokens: usize,
         completion_tokens: usize,
         finish_reason: String,
         clean_content: String,
@@ -419,6 +420,9 @@ pub async fn run_server(cfg: EngineConfig) -> Result<(), Box<dyn std::error::Err
             .as_ref()
             .map(|d| d.join("telemetry.jsonl"));
         let mut monitor = MemoryMonitor::new();
+        // Seed monitor with post-load memory state so if model loading itself pushed
+        // kernel pressure or headroom into Soft/Hard, the 30s growth cooldown starts immediately.
+        let _ = monitor.evaluate(MemorySample::sample_macos(), Instant::now());
         let mut idle_ladder = ReliefLadder::new();
         let mut last_idle_check = Instant::now();
         let mut last_activity = Instant::now();
@@ -720,13 +724,11 @@ fn handle_job(
     let mut processed = 0usize;
     let mut should_persist_ssd = false;
     let mut should_persist_system_ssd = false;
-    // Larger prefill chunks amortize expert reloads when running below full residency
-    // (each chunk loads each needed expert at most once per layer, so 2048-4096 cuts
-    // low-memory expert I/O and GPU-sync stalls by 2-4x with minimal activation RAM).
+    // Larger prefill chunks amortize expert reloads when running below full residency,
+    // while keeping chunks <= 2048 so mid-prefill cancellation and live memory pressure
+    // checks stay responsive.
     let prefill_chunk = if model.current_expert_slots() < model.config.num_experts {
-        if sample.available_bytes >= 5 * GIB {
-            4096
-        } else if sample.available_bytes >= 2 * GIB {
+        if sample.available_bytes >= 8 * GIB && sample.kernel_pressure < 2 {
             2048
         } else {
             1024
@@ -806,13 +808,13 @@ fn handle_job(
             }
         }
         if snapshot_system {
-            prefix_cache.insert_system_prefix(cache.clone());
+            prefix_cache.insert_system_prefix(cache.trimmed_clone());
             if cache.tokens.len() >= 256 {
                 should_persist_system_ssd = true;
             }
         }
         if snapshot_chat {
-            let snap = cache.clone();
+            let snap = cache.trimmed_clone();
             if multi_turn_chat
                 && (recomputed_tokens >= SSD_PERSIST_MIN_NEW_TOKENS
                     || (cached_len == 0 && snap.tokens.len() >= SSD_PERSIST_MIN_NEW_TOKENS))
@@ -829,7 +831,7 @@ fn handle_job(
 
     // Also save full prompt snapshot when there was no earlier boundary.
     if stable_boundary.is_none() {
-        let snap = cache.clone();
+        let snap = cache.trimmed_clone();
         if multi_turn_chat
             && (recomputed_tokens >= SSD_PERSIST_MIN_NEW_TOKENS
                 || (cached_len == 0 && snap.tokens.len() >= SSD_PERSIST_MIN_NEW_TOKENS))
@@ -1025,6 +1027,7 @@ fn handle_job(
 
     let _ = job.tx.blocking_send(StreamItem::Done {
         prompt_tokens: prompt_len,
+        cached_tokens: cached_len,
         completion_tokens,
         finish_reason,
         clean_content,
@@ -1166,6 +1169,7 @@ async fn chat_completions_handler(
                 }
                 StreamItem::Done {
                     prompt_tokens,
+                    cached_tokens,
                     completion_tokens,
                     finish_reason,
                     clean_content,
@@ -1198,7 +1202,10 @@ async fn chat_completions_handler(
                         "usage": {
                             "prompt_tokens": prompt_tokens,
                             "completion_tokens": completion_tokens,
-                            "total_tokens": prompt_tokens + completion_tokens
+                            "total_tokens": prompt_tokens + completion_tokens,
+                            "prompt_tokens_details": {
+                                "cached_tokens": cached_tokens
+                            }
                         }
                     }))
                     .into_response();
@@ -1288,6 +1295,7 @@ async fn chat_completions_handler(
                 }
                 StreamItem::Done {
                     prompt_tokens,
+                    cached_tokens,
                     completion_tokens,
                     finish_reason,
                     tool_calls,
@@ -1338,7 +1346,10 @@ async fn chat_completions_handler(
                         "usage": {
                             "prompt_tokens": prompt_tokens,
                             "completion_tokens": completion_tokens,
-                            "total_tokens": prompt_tokens + completion_tokens
+                            "total_tokens": prompt_tokens + completion_tokens,
+                            "prompt_tokens_details": {
+                                "cached_tokens": cached_tokens
+                            }
                         }
                     });
                     let _ = sse_tx

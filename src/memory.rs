@@ -332,8 +332,12 @@ pub fn target_expert_slots(
     }
 
     let held_expert_bytes = current_slots as u64 * bytes_per_slot_all_layers;
-    let spare = sample.available_bytes.saturating_sub(GROW_RESERVE_BYTES);
-    let budget = held_expert_bytes.saturating_add(spare);
+    let raw_spare = sample.available_bytes.saturating_sub(GROW_RESERVE_BYTES);
+    // macOS `available_bytes` includes file-backed inactive pages (such as mmap'd
+    // SafeTensors shards), so use 75% of spare headroom when sizing growth to avoid
+    // self-inducing Soft pressure or swap spikes.
+    let growth_spare = (raw_spare * 3) / 4;
+    let budget = held_expert_bytes.saturating_add(growth_spare);
     let desired = ((budget / bytes_per_slot_all_layers) as usize)
         .clamp(MIN_EXPERT_SLOTS, num_experts);
 
@@ -550,9 +554,9 @@ mod tests {
         assert_eq!(target_expert_slots(sample(20, 1, 1500, 32), 64, bytes_per_slot, 256, true, None), 256);
         // Jumps straight to full residency when ample headroom fits all experts (>= 64 slots)
         assert_eq!(target_expert_slots(s_ample, 64, bytes_per_slot, 256, true, None), 256);
-        // Uses higher RAM smoothly under Normal pressure (e.g. 8 GiB free at 128 slots -> ~201 slots)
+        // Uses higher RAM smoothly under Normal pressure (e.g. 8 GiB free at 128 slots -> ~182 slots)
         let grown = target_expert_slots(sample(8, 1, 0, 32), 128, bytes_per_slot, 256, true, None);
-        assert!(grown > 190 && grown <= 256, "expected higher RAM usage under low pressure, got {grown}");
+        assert!(grown >= 175 && grown <= 256, "expected higher RAM usage under low pressure, got {grown}");
         // Does not grow when available headroom is at or below GROW_RESERVE_BYTES (4 GiB)
         assert_eq!(target_expert_slots(sample(4, 1, 0, 32), 32, bytes_per_slot, 256, true, None), 32);
     }

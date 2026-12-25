@@ -93,6 +93,22 @@ impl ProjCache {
         self.biases.write_bytes_at(slot * self.s_row_bytes, b_bytes);
     }
 
+    fn pread_slot(
+        &mut self,
+        slot: usize,
+        w_loc: (std::os::unix::io::RawFd, u64, usize),
+        s_loc: (std::os::unix::io::RawFd, u64, usize),
+        b_loc: (std::os::unix::io::RawFd, u64, usize),
+    ) -> io::Result<()> {
+        self.weight
+            .pread_at(slot * self.w_row_bytes, w_loc.0, w_loc.1, w_loc.2)?;
+        self.scales
+            .pread_at(slot * self.s_row_bytes, s_loc.0, s_loc.1, s_loc.2)?;
+        self.biases
+            .pread_at(slot * self.s_row_bytes, b_loc.0, b_loc.1, b_loc.2)?;
+        Ok(())
+    }
+
     fn eval(&self) {
         Array::eval_many(&[&self.weight, &self.scales, &self.biases]);
     }
@@ -432,8 +448,9 @@ impl LayerExpertCache {
             }
         }
 
-        // Load missing experts directly from mmap into victim slots (zero heap allocations),
-        // falling back to reusable scratch buffers only if a shard is not memory-mapped.
+        // Load missing experts directly via contiguous `pread` into unified-memory Metal
+        // buffers (1 NVMe I/O per projection instead of 16-32 serial MADV_RANDOM mmap
+        // page faults, zero heap allocations, zero extra memcpy).
         let mut scratch: Option<(Vec<u8>, Vec<u8>, Vec<u8>)> = None;
         for batch in missing.chunks(MAX_MISS_BATCH) {
             for &exp in batch {
@@ -446,7 +463,13 @@ impl LayerExpertCache {
                     (&mut self.up, &self.spec.up),
                     (&mut self.down, &self.spec.down),
                 ] {
-                    if let (Some(w), Some(s), Some(b)) = (
+                    if let (Some(wl), Some(sl), Some(bl)) = (
+                        self.store.row_file_loc(&keys.weight, exp),
+                        self.store.row_file_loc(&keys.scales, exp),
+                        self.store.row_file_loc(&keys.biases, exp),
+                    ) {
+                        proj.pread_slot(slot, wl, sl, bl)?;
+                    } else if let (Some(w), Some(s), Some(b)) = (
                         self.store.row_slice(&keys.weight, exp),
                         self.store.row_slice(&keys.scales, exp),
                         self.store.row_slice(&keys.biases, exp),

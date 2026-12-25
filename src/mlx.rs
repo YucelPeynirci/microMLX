@@ -97,6 +97,7 @@ extern "C" {
     fn mlx_c_from_bytes(data: *const c_void, nbytes: usize, shape: *const c_int, ndim: c_int, dtype: c_int) -> *mut MlxArr;
     fn mlx_c_to_bytes(a: *const MlxArr, out: *mut c_void, max_bytes: usize) -> c_int;
     fn mlx_c_write_bytes_at(a: *mut MlxArr, byte_offset: usize, data: *const c_void, nbytes: usize) -> c_int;
+    fn mlx_c_pread_at(a: *mut MlxArr, byte_offset: usize, fd: c_int, file_offset: i64, nbytes: usize) -> c_int;
     fn mlx_c_item_i32(a: *const MlxArr) -> i32;
     fn mlx_c_item_f32(a: *const MlxArr) -> f32;
     fn mlx_c_zeros(shape: *const c_int, ndim: c_int, dtype: c_int) -> *mut MlxArr;
@@ -336,6 +337,29 @@ impl Array {
             )
         };
         assert_eq!(rc, 0, "mlx_c_write_bytes_at failed");
+    }
+
+    /// Read `nbytes` directly from `fd` at `file_offset` into this array's unified-memory
+    /// buffer at `byte_offset` via `pread`, issuing one contiguous I/O instead of serial
+    /// `MADV_RANDOM` mmap page faults.
+    pub fn pread_at(
+        &mut self,
+        byte_offset: usize,
+        fd: std::os::unix::io::RawFd,
+        file_offset: u64,
+        nbytes: usize,
+    ) -> std::io::Result<()> {
+        let rc = unsafe {
+            mlx_c_pread_at(self.ptr, byte_offset, fd, file_offset as i64, nbytes)
+        };
+        if rc == 0 {
+            Ok(())
+        } else {
+            Err(std::io::Error::new(
+                std::io::ErrorKind::Other,
+                format!("mlx_c_pread_at failed (rc={rc})"),
+            ))
+        }
     }
 
     pub fn to_vec_i32(&self) -> Vec<i32> {

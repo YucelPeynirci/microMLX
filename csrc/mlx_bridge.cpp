@@ -1,12 +1,14 @@
 #include "mlx_bridge.h"
 
 #include <mlx/mlx.h>
+#include <cerrno>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <exception>
 #include <optional>
 #include <string>
+#include <unistd.h>
 #include <vector>
 
 namespace mx = mlx::core;
@@ -135,6 +137,29 @@ int mlx_c_write_bytes_at(MlxArr* a, size_t byte_offset, const void* data, size_t
         return 0;
     } catch (const std::exception& e) {
         std::fprintf(stderr, "microMLX mlx_c_write_bytes_at exception: %s\n", e.what());
+        return -1;
+    }
+}
+
+int mlx_c_pread_at(MlxArr* a, size_t byte_offset, int fd, int64_t file_offset, size_t nbytes) {
+    try {
+        mx::eval(a->arr);
+        if (byte_offset + nbytes > a->arr.nbytes()) return -1;
+        uint8_t* dst = a->arr.data<uint8_t>() + byte_offset;
+        size_t done = 0;
+        while (done < nbytes) {
+            ssize_t n = ::pread(fd, dst + done, nbytes - done, static_cast<off_t>(file_offset + static_cast<int64_t>(done)));
+            if (n > 0) {
+                done += static_cast<size_t>(n);
+            } else if (n < 0 && errno == EINTR) {
+                continue;
+            } else {
+                return -1;
+            }
+        }
+        return 0;
+    } catch (const std::exception& e) {
+        std::fprintf(stderr, "microMLX mlx_c_pread_at exception: %s\n", e.what());
         return -1;
     }
 }

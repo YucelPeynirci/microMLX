@@ -241,6 +241,23 @@ impl SafetensorsStore {
         Ok(Array::from_bytes(&buf, &meta.shape, meta.dtype))
     }
 
+    /// Return `(raw_fd, file_offset, row_bytes)` for a single row along axis 0 so callers
+    /// can issue one contiguous `pread` directly into a unified-memory Metal buffer instead
+    /// of faulting individual pages through an `MADV_RANDOM` mmap.
+    #[inline]
+    pub fn row_file_loc(
+        &self,
+        name: &str,
+        row: usize,
+    ) -> Option<(std::os::unix::io::RawFd, u64, usize)> {
+        let meta = self.tensors.get(name)?;
+        let file = self.shards.get(meta.shard_idx)?;
+        let total_rows = meta.shape[0] as usize;
+        let row_bytes = meta.nbytes / total_rows;
+        let offset = meta.file_offset + (row * row_bytes) as u64;
+        Some((file.as_raw_fd(), offset, row_bytes))
+    }
+
     /// Zero-copy view of a single row along axis 0 when the shard is memory-mapped.
     #[inline]
     pub fn row_slice(&self, name: &str, row: usize) -> Option<&[u8]> {

@@ -6,6 +6,10 @@ use std::fs::{self, File};
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 
+/// Pre-allocation step size along the sequence axis for KV and QSA indexer caches,
+/// avoiding O(N^2) full-tensor copies on every single decode token.
+const KV_STEP: i32 = 256;
+
 /// Full-attention KV cache for one layer (plus QSA indexer keys/block_keys).
 #[derive(Clone)]
 pub struct AttentionCache {
@@ -14,6 +18,7 @@ pub struct AttentionCache {
     pub idx_keys: Option<Array>,
     pub idx_values: Option<Array>,
     pub offset: i32,
+    pub idx_offset: i32,
 }
 
 impl AttentionCache {
@@ -24,23 +29,170 @@ impl AttentionCache {
             idx_keys: None,
             idx_values: None,
             offset: 0,
+            idx_offset: 0,
         }
     }
 
-    /// Append `k, v: [B, H_kv, S, D]` and return the full `(keys, values)`.
+    /// Append `k, v: [B, H_kv, S, D]` into pre-allocated step buffers and return
+    /// exact views `[B, H_kv, offset, D]` without per-token full-history concatenation.
     pub fn update_kv(&mut self, k: &Array, v: &Array) -> (Array, Array) {
+        let b = k.dim(0);
+        let h = k.dim(1);
         let s = k.dim(2);
-        let (all_k, all_v) = match (&self.keys, &self.values) {
-            (Some(pk), Some(pv)) => (
-                Array::concatenate(&[pk, k], 2),
-                Array::concatenate(&[pv, v], 2),
-            ),
-            _ => (k.clone(), v.clone()),
+        let d = k.dim(3);
+        let prev = self.offset;
+        let new_offset = prev + s;
+
+        let need_alloc = match &self.keys {
+            Some(pk) => new_offset > pk.dim(2),
+            None => true,
         };
-        self.offset += s;
-        self.keys = Some(all_k.clone());
-        self.values = Some(all_v.clone());
-        (all_k, all_v)
+        if need_alloc {
+            let n_steps = (KV_STEP + s - 1) / KV_STEP;
+            let grow = n_steps * KV_STEP;
+            let k_pad = Array::zeros(&[b, h, grow, d], k.dtype());
+            let v_pad = Array::zeros(&[b, h, grow, d], v.dtype());
+            match (&self.keys, &self.values) {
+                (Some(pk), Some(pv)) => {
+                    let cur_k = if prev < pk.dim(2) {
+                        pk.slice(&[0, 0, 0, 0], &[b, h, prev, d])
+                    } else {
+                        pk.clone()
+                    };
+                    let cur_v = if prev < pv.dim(2) {
+                        pv.slice(&[0, 0, 0, 0], &[b, h, prev, d])
+                    } else {
+                        pv.clone()
+                    };
+                    self.keys = Some(Array::concatenate(&[&cur_k, &k_pad], 2));
+                    self.values = Some(Array::concatenate(&[&cur_v, &v_pad], 2));
+                }
+                _ => {
+                    self.keys = Some(k_pad);
+                    self.values = Some(v_pad);
+                }
+            }
+        }
+
+        let start = [0, 0, prev, 0];
+        let stop = [b, h, new_offset, d];
+        let updated_k = self.keys.as_ref().unwrap().slice_update(k, &start, &stop);
+        let updated_v = self.values.as_ref().unwrap().slice_update(v, &start, &stop);
+        self.offset = new_offset;
+        self.keys = Some(updated_k.clone());
+        self.values = Some(updated_v.clone());
+
+        (
+            updated_k.slice(&[0, 0, 0, 0], &[b, h, new_offset, d]),
+            updated_v.slice(&[0, 0, 0, 0], &[b, h, new_offset, d]),
+        )
+    }
+
+    /// Append `raw_k: [B, S, D]` into the pre-allocated QSA `idx_keys` buffer and return `[B, kv_len, D]`.
+    pub fn update_idx_keys(&mut self, raw_k: &Array) -> Array {
+        let b = raw_k.dim(0);
+        let s = raw_k.dim(1);
+        let d = raw_k.dim(2);
+        let prev = self.idx_offset;
+        let new_len = prev + s;
+
+        let need_alloc = match &self.idx_keys {
+            Some(pk) => new_len > pk.dim(1),
+            None => true,
+        };
+        if need_alloc {
+            let grow = ((KV_STEP + s - 1) / KV_STEP) * KV_STEP;
+            let pad = Array::zeros(&[b, grow, d], raw_k.dtype());
+            self.idx_keys = Some(match &self.idx_keys {
+                Some(pk) => {
+                    let cur = if prev < pk.dim(1) {
+                        pk.slice(&[0, 0, 0], &[b, prev, d])
+                    } else {
+                        pk.clone()
+                    };
+                    Array::concatenate(&[&cur, &pad], 1)
+                }
+                None => pad,
+            });
+        }
+
+        let updated = self
+            .idx_keys
+            .as_ref()
+            .unwrap()
+            .slice_update(raw_k, &[0, prev, 0], &[b, new_len, d]);
+        self.idx_keys = Some(updated.clone());
+        updated.slice(&[0, 0, 0], &[b, new_len, d])
+    }
+
+    /// Append `block_keys_new: [B, S, D]` into the pre-allocated QSA `idx_values` buffer,
+    /// advance `idx_offset`, and return `[B, kv_len, D]`.
+    pub fn update_idx_values(&mut self, block_keys_new: &Array) -> Array {
+        let b = block_keys_new.dim(0);
+        let s = block_keys_new.dim(1);
+        let d = block_keys_new.dim(2);
+        let prev = self.idx_offset;
+        let new_len = prev + s;
+
+        let need_alloc = match &self.idx_values {
+            Some(pv) => new_len > pv.dim(1),
+            None => true,
+        };
+        if need_alloc {
+            let grow = ((KV_STEP + s - 1) / KV_STEP) * KV_STEP;
+            let pad = Array::zeros(&[b, grow, d], block_keys_new.dtype());
+            self.idx_values = Some(match &self.idx_values {
+                Some(pv) => {
+                    let cur = if prev < pv.dim(1) {
+                        pv.slice(&[0, 0, 0], &[b, prev, d])
+                    } else {
+                        pv.clone()
+                    };
+                    Array::concatenate(&[&cur, &pad], 1)
+                }
+                None => pad,
+            });
+        }
+
+        let updated = self.idx_values.as_ref().unwrap().slice_update(
+            block_keys_new,
+            &[0, prev, 0],
+            &[b, new_len, d],
+        );
+        self.idx_offset = new_len;
+        self.idx_values = Some(updated.clone());
+        updated.slice(&[0, 0, 0], &[b, new_len, d])
+    }
+
+    /// Return a clone whose backing buffers are sliced to exact `offset` / `idx_offset`
+    /// so RAM prefix snapshots and SSD `.kv` files do not store wasted step padding.
+    pub fn trimmed_clone(&self) -> Self {
+        let trim_4d = |opt: &Option<Array>, len: i32| -> Option<Array> {
+            opt.as_ref().map(|a| {
+                if a.dim(2) > len {
+                    a.slice(&[0, 0, 0, 0], &[a.dim(0), a.dim(1), len, a.dim(3)])
+                } else {
+                    a.clone()
+                }
+            })
+        };
+        let trim_3d = |opt: &Option<Array>, len: i32| -> Option<Array> {
+            opt.as_ref().map(|a| {
+                if a.dim(1) > len {
+                    a.slice(&[0, 0, 0], &[a.dim(0), len, a.dim(2)])
+                } else {
+                    a.clone()
+                }
+            })
+        };
+        Self {
+            keys: trim_4d(&self.keys, self.offset),
+            values: trim_4d(&self.values, self.offset),
+            idx_keys: trim_3d(&self.idx_keys, self.idx_offset),
+            idx_values: trim_3d(&self.idx_values, self.idx_offset),
+            offset: self.offset,
+            idx_offset: self.idx_offset,
+        }
     }
 }
 
@@ -97,6 +249,22 @@ impl ModelCache {
 
     pub fn seq_len(&self) -> usize {
         self.tokens.len()
+    }
+
+    /// Clone with full-attention step buffers sliced to exact `offset` / `idx_offset`.
+    pub fn trimmed_clone(&self) -> Self {
+        let layers = self
+            .layers
+            .iter()
+            .map(|l| match l {
+                LayerCache::Full(c) => LayerCache::Full(c.trimmed_clone()),
+                LayerCache::Linear(c) => LayerCache::Linear(c.clone()),
+            })
+            .collect();
+        Self {
+            layers,
+            tokens: self.tokens.clone(),
+        }
     }
 
     pub fn eval_all(&self) {
@@ -425,12 +593,14 @@ fn read_ssd_file(path: &Path, prompt_tokens: &[i32]) -> io::Result<ModelCache> {
             let values = read_opt_arr(&mut f)?;
             let idx_keys = read_opt_arr(&mut f)?;
             let idx_values = read_opt_arr(&mut f)?;
+            let idx_offset = idx_keys.as_ref().map_or(0, |a| a.dim(1));
             layers.push(LayerCache::Full(AttentionCache {
                 keys,
                 values,
                 idx_keys,
                 idx_values,
                 offset,
+                idx_offset,
             }));
         } else {
             let conv_state = read_opt_arr(&mut f)?;
@@ -629,5 +799,42 @@ mod tests {
         // Hard pressure / idle unload clears both.
         pc.evict_ram();
         assert!(pc.lookup(&session2).is_none());
+    }
+
+    #[test]
+    fn step_preallocated_kv_and_idx_caches_grow_and_trim_cleanly() {
+        let mut ac = AttentionCache::new();
+        // Prefill 250 tokens, then decode 10 tokens crossing the 256-token step boundary.
+        let k0 = Array::ones(&[1, 2, 250, 4], Dtype::F32);
+        let v0 = Array::zeros(&[1, 2, 250, 4], Dtype::F32);
+        let (ka, va) = ac.update_kv(&k0, &v0);
+        assert_eq!(ka.shape(), vec![1, 2, 250, 4]);
+        assert_eq!(va.shape(), vec![1, 2, 250, 4]);
+        assert_eq!(ac.keys.as_ref().unwrap().dim(2), KV_STEP);
+
+        let rk0 = Array::ones(&[1, 250, 4], Dtype::F32);
+        let bk0 = Array::zeros(&[1, 250, 4], Dtype::F32);
+        assert_eq!(ac.update_idx_keys(&rk0).shape(), vec![1, 250, 4]);
+        assert_eq!(ac.update_idx_values(&bk0).shape(), vec![1, 250, 4]);
+
+        for step in 1..=10 {
+            let k1 = Array::ones(&[1, 2, 1, 4], Dtype::F32);
+            let v1 = Array::zeros(&[1, 2, 1, 4], Dtype::F32);
+            let (k_cur, _) = ac.update_kv(&k1, &v1);
+            assert_eq!(k_cur.dim(2), 250 + step);
+            let rk1 = Array::ones(&[1, 1, 4], Dtype::F32);
+            let bk1 = Array::zeros(&[1, 1, 4], Dtype::F32);
+            assert_eq!(ac.update_idx_keys(&rk1).dim(1), 250 + step);
+            assert_eq!(ac.update_idx_values(&bk1).dim(1), 250 + step);
+        }
+        assert_eq!(ac.offset, 260);
+        assert_eq!(ac.idx_offset, 260);
+        assert_eq!(ac.keys.as_ref().unwrap().dim(2), KV_STEP * 2);
+
+        let trimmed = ac.trimmed_clone();
+        assert_eq!(trimmed.keys.as_ref().unwrap().dim(2), 260);
+        assert_eq!(trimmed.values.as_ref().unwrap().dim(2), 260);
+        assert_eq!(trimmed.idx_keys.as_ref().unwrap().dim(1), 260);
+        assert_eq!(trimmed.idx_values.as_ref().unwrap().dim(1), 260);
     }
 }

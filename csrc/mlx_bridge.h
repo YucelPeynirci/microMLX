@@ -48,6 +48,7 @@ int mlx_c_dtype(const MlxArr* a);
 MlxArr* mlx_c_from_bytes(const void* data, size_t nbytes, const int* shape, int ndim, int dtype);
 int mlx_c_to_bytes(const MlxArr* a, void* out, size_t max_bytes);
 int mlx_c_write_bytes_at(MlxArr* a, size_t byte_offset, const void* data, size_t nbytes);
+int mlx_c_pread_at(MlxArr* a, size_t byte_offset, int fd, int64_t file_offset, size_t nbytes);
 int32_t mlx_c_item_i32(const MlxArr* a);
 float mlx_c_item_f32(const MlxArr* a);
 MlxArr* mlx_c_zeros(const int* shape, int ndim, int dtype);

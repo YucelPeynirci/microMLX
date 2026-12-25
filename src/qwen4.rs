@@ -859,16 +859,10 @@ impl QsaIndexer {
             .slice(&[0, 0, split], &[b, s, split + self.head_dim])
             .reshape(&[b, s, self.head_dim]);
 
-        let prev_offset = cache
-            .idx_keys
-            .as_ref()
-            .map_or(0, |k| k.dim(1));
+        let prev_offset = cache.idx_offset;
 
-        // Append raw_k to idx_keys: [B, kv_len, head_dim]
-        let all_k = match &cache.idx_keys {
-            Some(pk) => Array::concatenate(&[pk, &raw_k], 1),
-            None => raw_k.clone(),
-        };
+        // Append raw_k into pre-allocated idx_keys: [B, kv_len, head_dim]
+        let all_k = cache.update_idx_keys(&raw_k);
         let kv_len = all_k.dim(1);
 
         // Compute pooled block keys for the newly added S rows.
@@ -896,12 +890,7 @@ impl QsaIndexer {
         )
         .squeeze(1);
 
-        let all_vals = match &cache.idx_values {
-            Some(pv) => Array::concatenate(&[pv, &block_keys_new], 1),
-            None => block_keys_new,
-        };
-        cache.idx_keys = Some(all_k);
-        cache.idx_values = Some(all_vals.clone());
+        let all_vals = cache.update_idx_values(&block_keys_new);
 
         if kv_len <= self.token_budget {
             return None;
