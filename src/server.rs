@@ -241,6 +241,32 @@ fn should_enable_thinking(req: &ChatCompletionRequest) -> bool {
     }
 }
 
+/// Detect an exact repeating suffix of `repeats` consecutive copies of a `p`-token
+/// sequence (`min_period <= p <= max_period`) to break degenerate decode loops.
+pub(crate) fn detect_repetition_loop(
+    tokens: &[i32],
+    min_period: usize,
+    max_period: usize,
+    repeats: usize,
+) -> bool {
+    let n = tokens.len();
+    if repeats < 2 || n == 0 {
+        return false;
+    }
+    let last = tokens[n - 1];
+    let hi = max_period.min(n / repeats);
+    for p in min_period.max(1)..=hi {
+        if tokens[n - 1 - p] != last {
+            continue;
+        }
+        let span = p * (repeats - 1);
+        if tokens[n - span..n] == tokens[n - span - p..n - p] {
+            return true;
+        }
+    }
+    false
+}
+
 /// Bound thinking tokens by `reasoning_effort` and `max_new` so runaway `<think>`
 /// loops cannot exhaust the output budget and return an empty `finish_reason=length`.
 pub(crate) fn thinking_token_budget(req: &ChatCompletionRequest, max_new: usize) -> Option<usize> {
@@ -774,6 +800,8 @@ fn handle_job(
     let mut in_think = enable_thinking;
     let think_budget = thinking_token_budget(&job.req, max_new);
     let mut think_tokens = 0usize;
+    let mut think_closed_by_budget = false;
+    let mut recent_tokens: Vec<i32> = Vec::with_capacity(512);
     let mut utf8_buf: Vec<u8> = Vec::new();
     let mut full_content = String::new();
     let mut tool_filter = ToolCallStreamFilter::new();
@@ -792,22 +820,33 @@ fn handle_job(
             finish_reason = "stop".to_string();
             break;
         }
-        // Gracefully close `<think>` once the reasoning budget is reached so the model
-        // always has remaining output tokens to emit its visible answer or tool call.
+        // Gracefully close `<think>` once the reasoning budget is reached or if
+        // the model enters a degenerate repetition loop inside `<think>`, so it
+        // always has remaining output tokens to emit its answer or tool call.
+        let think_looping = in_think
+            && think_tokens >= 64
+            && (detect_repetition_loop(&recent_tokens, 1, 4, 8)
+                || detect_repetition_loop(&recent_tokens, 5, 64, 4));
         if in_think
             && next_id as u32 != tokenizer.think_end_id
-            && think_budget.is_some_and(|cap| think_tokens >= cap)
+            && (think_looping || think_budget.is_some_and(|cap| think_tokens >= cap))
         {
             next_id = tokenizer.think_end_id as i32;
+            think_closed_by_budget = true;
         }
         completion_tokens += 1;
 
         let next_u32 = next_id as u32;
         if next_u32 == tokenizer.think_end_id {
             in_think = false;
+            recent_tokens.clear();
         } else if next_u32 == tokenizer.think_start_id {
-            in_think = true;
+            if !think_closed_by_budget {
+                in_think = true;
+                recent_tokens.clear();
+            }
         } else {
+            recent_tokens.push(next_id);
             if in_think {
                 think_tokens += 1;
             }
@@ -841,6 +880,15 @@ fn handle_job(
                         }
                     }
                 }
+            }
+            // Break degenerate repetition loops outside `<think>` so a stuck
+            // response or unclosed `<tool_call>` cannot stall until `max_new`.
+            if !in_think
+                && (detect_repetition_loop(&recent_tokens, 1, 3, 24)
+                    || detect_repetition_loop(&recent_tokens, 4, 64, 6))
+            {
+                finish_reason = "stop".to_string();
+                break;
             }
         }
 
@@ -1346,5 +1394,23 @@ mod tests {
         buf.extend_from_slice(&[0xFF, b'o', b'k']);
         assert_eq!(drain_utf8_buf(&mut buf).as_deref(), Some("\u{FFFD}ok"));
         assert!(buf.is_empty());
+    }
+
+    #[test]
+    fn detect_repetition_loop_catches_periodic_loops_without_false_positives() {
+        let mut seq = vec![1, 2, 3, 4, 5];
+        assert!(!detect_repetition_loop(&seq, 1, 64, 4));
+        // 3 repeats of a 6-token phrase is not yet 4 repeats.
+        let phrase = [10, 11, 12, 13, 14, 15];
+        for _ in 0..3 {
+            seq.extend_from_slice(&phrase);
+        }
+        assert!(!detect_repetition_loop(&seq, 5, 64, 4));
+        // 4th consecutive repeat triggers detection.
+        seq.extend_from_slice(&phrase);
+        assert!(detect_repetition_loop(&seq, 5, 64, 4));
+        // Single-token stutter (8x) triggers short-period detector.
+        let stutter = vec![42; 8];
+        assert!(detect_repetition_loop(&stutter, 1, 4, 8));
     }
 }
