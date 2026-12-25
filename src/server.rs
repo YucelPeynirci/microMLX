@@ -32,6 +32,7 @@ use tokio_stream::wrappers::ReceiverStream;
 
 const PREFILL_CHUNK_SIZE: usize = 512;
 const DEFAULT_MAX_NEW_TOKENS: usize = 32_768;
+const MAX_BATCH_SLOTS: usize = 8;
 const METAL_CACHE_LIMIT_BYTES: usize = 1024 * 1024 * 1024;
 /// Persist prefix snapshots to SSD only after substantial new prefill work in a
 /// multi-turn conversation, avoiding multi-hundred-MB disk writes on one-shot
@@ -642,16 +643,31 @@ pub async fn run_server(cfg: EngineConfig) -> Result<(), Box<dyn std::error::Err
                     }
                 }
             }
-            handle_job(
-                model.as_mut().unwrap(),
-                &tokenizer,
-                &mut prefix_cache,
-                &mut monitor,
-                &worker_cfg,
-                telemetry_path.as_ref(),
-                &expert_slots_worker,
-                job,
-            );
+            match model.as_mut().unwrap() {
+                EngineModel::Qwen4(_) => {
+                    handle_job(
+                        model.as_mut().unwrap(),
+                        &tokenizer,
+                        &mut prefix_cache,
+                        &mut monitor,
+                        &worker_cfg,
+                        telemetry_path.as_ref(),
+                        &expert_slots_worker,
+                        job,
+                    );
+                }
+                EngineModel::Generic(gen_model) => {
+                    handle_generic_batch(
+                        gen_model,
+                        &tokenizer,
+                        &mut prefix_cache,
+                        &mut monitor,
+                        telemetry_path.as_ref(),
+                        &mut job_rx,
+                        job,
+                    );
+                }
+            }
             last_activity = Instant::now();
             last_idle_check = Instant::now();
         }
@@ -1211,6 +1227,477 @@ fn handle_job(
             prefix_cache.persist_latest_to_ssd();
         }
     }
+}
+
+struct ActiveSlot {
+    job: WorkerJob,
+    cache: ModelCache,
+    logits: Array,
+    prompt_len: usize,
+    recomputed_tokens: usize,
+    prefill_ms: f64,
+    decode_start: Instant,
+    max_new: usize,
+    temperature: f32,
+    top_p: f32,
+    completion_tokens: usize,
+    in_think: bool,
+    think_tokens: usize,
+    think_closed_by_loop: bool,
+    recent_tokens: Vec<i32>,
+    utf8_buf: Vec<u8>,
+    full_content: String,
+    tool_filter: ToolCallStreamFilter,
+    finish_reason: String,
+    cancelled: bool,
+}
+
+fn admit_generic_slot(
+    model: &mut GenericModel,
+    tokenizer: &Tokenizer,
+    prefix_cache: &mut PrefixCache,
+    monitor: &mut MemoryMonitor,
+    telemetry_path: Option<&PathBuf>,
+    job: WorkerJob,
+) -> Option<ActiveSlot> {
+    if job.cancelled.load(Ordering::Relaxed) || job.tx.is_closed() {
+        return None;
+    }
+    let now = Instant::now();
+    let sample = MemorySample::sample_macos();
+    if monitor.evaluate(sample, now) == PressureLevel::Hard {
+        mlx::clear_cache();
+        prefix_cache.evict_ram();
+        release_heap_memory();
+        if monitor.evaluate(MemorySample::sample_macos(), Instant::now()) == PressureLevel::Hard {
+            let _ = job.tx.blocking_send(StreamItem::Overloaded(
+                "System memory pressure is critical; retry once memory is available.".into(),
+            ));
+            return None;
+        }
+    }
+    if job.tx.blocking_send(StreamItem::Admitted).is_err() {
+        return None;
+    }
+
+    let enable_thinking = tokenizer.prompt_uses_think && should_enable_thinking(&job.req);
+    let chat_format = tokenizer.chat_format(&model.model_type);
+    let prompt_str = format_chat_prompt_for(
+        &job.req.messages,
+        job.req.tools.as_deref(),
+        enable_thinking,
+        chat_format,
+        tokenizer.prompt_uses_think,
+        tokenizer.bos_token.as_deref(),
+    );
+    let prompt_tokens = tokenizer.encode(&prompt_str);
+    let prompt_len = prompt_tokens.len();
+    if prompt_len == 0 {
+        let _ = job.tx.blocking_send(StreamItem::Error("Empty prompt".into()));
+        return None;
+    }
+
+    let max_new = job
+        .req
+        .max_completion_tokens
+        .or(job.req.max_tokens)
+        .unwrap_or(DEFAULT_MAX_NEW_TOKENS)
+        .min(model.max_position_embeddings.saturating_sub(prompt_len).max(1));
+    let temperature = job.req.temperature.unwrap_or(0.0);
+    let top_p = job.req.top_p.unwrap_or(1.0);
+
+    let mut cache = prefix_cache
+        .lookup(&prompt_tokens)
+        .unwrap_or_else(|| model.make_cache());
+    let cached_len = cache.seq_len();
+    let recomputed_tokens = prompt_len.saturating_sub(cached_len);
+
+    let stable_boundary = prompt_tokens
+        .iter()
+        .rposition(|&t| t as u32 == tokenizer.im_end_id)
+        .map(|idx| idx + 1)
+        .filter(|&b| b > cached_len && b < prompt_len);
+    let first_im_end = if job.req.messages.first().is_some_and(|m| m.role == "system") {
+        prompt_tokens
+            .iter()
+            .position(|&t| t as u32 == tokenizer.im_end_id)
+            .map(|idx| idx + 1)
+    } else {
+        None
+    };
+    if let Some(fb) = first_im_end {
+        if cached_len == fb && !prefix_cache.has_system_prefix(&prompt_tokens[..fb]) {
+            prefix_cache.insert_system_prefix(cache.clone());
+        }
+    }
+    let system_boundary =
+        first_im_end.filter(|&b| b > cached_len && b < stable_boundary.unwrap_or(prompt_len));
+
+    let prefill_start = Instant::now();
+    let mut segments: Vec<(&[i32], bool, bool, bool)> = Vec::with_capacity(3);
+    let mut cursor = cached_len;
+    if let Some(sb) = system_boundary {
+        segments.push((&prompt_tokens[cursor..sb], false, true, false));
+        cursor = sb;
+    }
+    if let Some(b) = stable_boundary {
+        segments.push((&prompt_tokens[cursor..b], false, false, true));
+        cursor = b;
+    }
+    segments.push((&prompt_tokens[cursor..], true, false, false));
+
+    let mut last_logits: Option<Array> = None;
+    let mut processed = 0usize;
+    for (seg, wants_logits, snap_sys, snap_chat) in segments {
+        for (chunk_idx, chunk) in seg.chunks(1024).enumerate() {
+            if job.cancelled.load(Ordering::Relaxed) || job.tx.is_closed() {
+                flush_telemetry(
+                    telemetry_path,
+                    &TelemetryRecord {
+                        recomputed_tokens: processed,
+                        prefill_ms: prefill_start.elapsed().as_secs_f64() * 1000.0,
+                        decode_tok_s: 0.0,
+                        completion_tokens: 0,
+                        cancelled: true,
+                    },
+                );
+                return None;
+            }
+            let is_last = (chunk_idx + 1) * 1024 >= seg.len();
+            let logits = match model.forward(chunk, &mut cache, wants_logits && is_last) {
+                Ok(l) => l,
+                Err(e) => {
+                    let _ = job.tx.blocking_send(StreamItem::Error(format!("prefill error: {e}")));
+                    return None;
+                }
+            };
+            processed += chunk.len();
+            cache.eval_all();
+            if let Some(l) = logits {
+                last_logits = Some(l.reshape(&[model.vocab_size as i32]));
+            }
+        }
+        if snap_sys {
+            prefix_cache.insert_system_prefix(cache.trimmed_clone());
+        }
+        if snap_chat {
+            prefix_cache.insert_with_policy(cache.trimmed_clone(), false);
+        }
+    }
+    if stable_boundary.is_none() {
+        prefix_cache.insert_with_policy(cache.trimmed_clone(), false);
+    }
+
+    let Some(logits) = last_logits else {
+        let _ = job.tx.blocking_send(StreamItem::Error("no logits produced".into()));
+        return None;
+    };
+    Some(ActiveSlot {
+        job,
+        cache,
+        logits,
+        prompt_len,
+        recomputed_tokens,
+        prefill_ms: prefill_start.elapsed().as_secs_f64() * 1000.0,
+        decode_start: Instant::now(),
+        max_new,
+        temperature,
+        top_p,
+        completion_tokens: 0,
+        in_think: enable_thinking,
+        think_tokens: 0,
+        think_closed_by_loop: false,
+        recent_tokens: Vec::with_capacity(256),
+        utf8_buf: Vec::new(),
+        full_content: String::new(),
+        tool_filter: ToolCallStreamFilter::new(),
+        finish_reason: "length".to_string(),
+        cancelled: false,
+    })
+}
+
+fn finish_generic_slot(
+    mut slot: ActiveSlot,
+    prefix_cache: &mut PrefixCache,
+    telemetry_path: Option<&PathBuf>,
+) {
+    if !slot.cancelled {
+        if !slot.utf8_buf.is_empty() {
+            let tail = String::from_utf8_lossy(&slot.utf8_buf).into_owned();
+            if slot.in_think {
+                let _ = slot.job.tx.blocking_send(StreamItem::Delta {
+                    content: None,
+                    reasoning: Some(tail),
+                });
+            } else {
+                slot.full_content.push_str(&tail);
+                if let Some(emit) = slot.tool_filter.push(&tail) {
+                    let _ = slot.job.tx.blocking_send(StreamItem::Delta {
+                        content: Some(emit),
+                        reasoning: None,
+                    });
+                }
+            }
+        }
+        if let Some(tail) = slot.tool_filter.finish() {
+            let _ = slot.job.tx.blocking_send(StreamItem::Delta {
+                content: Some(tail),
+                reasoning: None,
+            });
+        }
+        let (clean_content, tool_calls) =
+            parse_tool_calls_with_schema(&slot.full_content, slot.job.req.tools.as_deref());
+        let final_clean = if tool_calls.is_empty() && slot.tool_filter.was_suppressed() {
+            if let Some(pos) = slot.full_content.find(TOOL_CALL_OPEN_TAG) {
+                let _ = slot.job.tx.blocking_send(StreamItem::Delta {
+                    content: Some(slot.full_content[pos..].to_string()),
+                    reasoning: None,
+                });
+            }
+            slot.full_content.clone()
+        } else {
+            clean_content
+        };
+        let final_reason = if !tool_calls.is_empty() {
+            "tool_calls".to_string()
+        } else {
+            slot.finish_reason.clone()
+        };
+        let _ = slot.job.tx.blocking_send(StreamItem::Done {
+            finish_reason: final_reason,
+            tool_calls,
+            prompt_tokens: slot.prompt_len,
+            completion_tokens: slot.completion_tokens,
+            cached_tokens: slot.prompt_len.saturating_sub(slot.recomputed_tokens),
+            clean_content: final_clean,
+        });
+        if slot.completion_tokens > 0 {
+            prefix_cache.insert_with_policy(slot.cache.trimmed_clone(), false);
+        }
+    }
+    let decode_secs = slot.decode_start.elapsed().as_secs_f64();
+    let decode_tok_s = if decode_secs > 0.0 && slot.completion_tokens > 0 {
+        slot.completion_tokens as f64 / decode_secs
+    } else {
+        0.0
+    };
+    flush_telemetry(
+        telemetry_path,
+        &TelemetryRecord {
+            recomputed_tokens: slot.recomputed_tokens,
+            prefill_ms: slot.prefill_ms,
+            decode_tok_s,
+            completion_tokens: slot.completion_tokens,
+            cancelled: slot.cancelled,
+        },
+    );
+}
+
+/// Continuous multi-session batched decode loop for `GenericModel`:
+/// runs up to `MAX_BATCH_SLOTS` concurrent sessions sharing one read of all
+/// model weights per decode step while keeping per-session KV/prefix caches.
+fn handle_generic_batch(
+    model: &mut GenericModel,
+    tokenizer: &Tokenizer,
+    prefix_cache: &mut PrefixCache,
+    monitor: &mut MemoryMonitor,
+    telemetry_path: Option<&PathBuf>,
+    job_rx: &mut mpsc::Receiver<WorkerJob>,
+    first_job: WorkerJob,
+) {
+    let mut active: Vec<ActiveSlot> = Vec::with_capacity(MAX_BATCH_SLOTS);
+    if let Some(slot) = admit_generic_slot(
+        model,
+        tokenizer,
+        prefix_cache,
+        monitor,
+        telemetry_path,
+        first_job,
+    ) {
+        active.push(slot);
+    }
+
+    let mut step_count = 0usize;
+    let mut last_pressure_check = Instant::now();
+
+    while !active.is_empty() {
+        // Admit any queued concurrent requests before the next decode step.
+        while active.len() < MAX_BATCH_SLOTS {
+            match job_rx.try_recv() {
+                Ok(new_job) => {
+                    if let Some(slot) = admit_generic_slot(
+                        model,
+                        tokenizer,
+                        prefix_cache,
+                        monitor,
+                        telemetry_path,
+                        new_job,
+                    ) {
+                        active.push(slot);
+                    }
+                }
+                Err(_) => break,
+            }
+        }
+
+        // Sample next token for every active slot. When all active slots are greedy,
+        // fuse their GPU argmax evaluations into a single `eval_many` roundtrip.
+        let all_greedy = active.iter().all(|s| s.temperature <= 1e-4);
+        let sampled: Vec<i32> = if all_greedy {
+            let argmaxes: Vec<Array> = active.iter().map(|s| s.logits.argmax(-1)).collect();
+            let refs: Vec<&Array> = argmaxes.iter().collect();
+            Array::eval_many(&refs);
+            argmaxes.iter().map(|a| a.item_i32()).collect()
+        } else {
+            active
+                .iter()
+                .map(|s| sample_token(&s.logits, s.temperature, s.top_p))
+                .collect()
+        };
+
+        let mut next_active: Vec<ActiveSlot> = Vec::with_capacity(active.len());
+        let mut next_ids: Vec<i32> = Vec::with_capacity(active.len());
+
+        for (mut slot, mut next_id) in active.into_iter().zip(sampled.into_iter()) {
+            if slot.job.cancelled.load(Ordering::Relaxed) || slot.job.tx.is_closed() {
+                slot.cancelled = true;
+                finish_generic_slot(slot, prefix_cache, telemetry_path);
+                continue;
+            }
+            if next_id < 0 || tokenizer.is_eos(next_id as u32) {
+                slot.finish_reason = "stop".to_string();
+                finish_generic_slot(slot, prefix_cache, telemetry_path);
+                continue;
+            }
+            let think_looping = slot.in_think
+                && tokenizer.has_think_tokens
+                && slot.think_tokens >= 64
+                && (detect_repetition_loop(&slot.recent_tokens, 1, 4, 8)
+                    || detect_repetition_loop(&slot.recent_tokens, 5, 64, 4));
+            if slot.in_think
+                && tokenizer.has_think_tokens
+                && next_id as u32 != tokenizer.think_end_id
+                && think_looping
+            {
+                next_id = tokenizer.think_end_id as i32;
+                slot.think_closed_by_loop = true;
+            }
+            slot.completion_tokens += 1;
+
+            let next_u32 = next_id as u32;
+            let mut stopped = false;
+            if tokenizer.has_think_tokens && next_u32 == tokenizer.think_end_id {
+                slot.in_think = false;
+                slot.recent_tokens.clear();
+                slot.utf8_buf.clear();
+            } else if tokenizer.has_think_tokens && next_u32 == tokenizer.think_start_id {
+                if !slot.think_closed_by_loop {
+                    slot.in_think = true;
+                    slot.recent_tokens.clear();
+                    slot.utf8_buf.clear();
+                }
+            } else {
+                slot.recent_tokens.push(next_id);
+                if slot.in_think {
+                    slot.think_tokens += 1;
+                }
+                slot.utf8_buf
+                    .extend_from_slice(&tokenizer.decode_token_bytes(next_u32));
+                if let Some(piece) = drain_utf8_buf(&mut slot.utf8_buf) {
+                    if slot.in_think {
+                        if slot
+                            .job
+                            .tx
+                            .blocking_send(StreamItem::Delta {
+                                content: None,
+                                reasoning: Some(piece),
+                            })
+                            .is_err()
+                        {
+                            slot.cancelled = true;
+                            stopped = true;
+                        }
+                    } else {
+                        slot.full_content.push_str(&piece);
+                        if let Some(emit) = slot.tool_filter.push(&piece) {
+                            if slot
+                                .job
+                                .tx
+                                .blocking_send(StreamItem::Delta {
+                                    content: Some(emit),
+                                    reasoning: None,
+                                })
+                                .is_err()
+                            {
+                                slot.cancelled = true;
+                                stopped = true;
+                            }
+                        }
+                    }
+                }
+                if !stopped
+                    && !slot.in_think
+                    && (detect_repetition_loop(&slot.recent_tokens, 1, 3, 24)
+                        || detect_repetition_loop(&slot.recent_tokens, 4, 64, 6))
+                {
+                    slot.finish_reason = "stop".to_string();
+                    stopped = true;
+                }
+            }
+
+            if stopped || slot.completion_tokens >= slot.max_new {
+                finish_generic_slot(slot, prefix_cache, telemetry_path);
+            } else {
+                next_ids.push(next_id);
+                next_active.push(slot);
+            }
+        }
+
+        active = next_active;
+        if active.is_empty() {
+            break;
+        }
+
+        // Batched forward decode step across all remaining active sessions.
+        let mut cache_refs: Vec<&mut ModelCache> =
+            active.iter_mut().map(|s| &mut s.cache).collect();
+        match model.forward_decode_batch(&next_ids, &mut cache_refs) {
+            Ok(batch_logits) => {
+                let vocab = model.vocab_size as i32;
+                for (i, slot) in active.iter_mut().enumerate() {
+                    slot.logits = batch_logits
+                        .slice(&[i as i32, 0], &[i as i32 + 1, vocab])
+                        .reshape(&[vocab]);
+                }
+            }
+            Err(e) => {
+                for mut slot in active.drain(..) {
+                    let _ = slot
+                        .job
+                        .tx
+                        .blocking_send(StreamItem::Error(format!("decode error: {e}")));
+                    slot.cancelled = true;
+                    finish_generic_slot(slot, prefix_cache, telemetry_path);
+                }
+                break;
+            }
+        }
+
+        step_count += 1;
+        if step_count % 16 == 0 || last_pressure_check.elapsed() >= Duration::from_millis(250) {
+            last_pressure_check = Instant::now();
+            let lvl = monitor.evaluate(MemorySample::sample_macos(), last_pressure_check);
+            if lvl == PressureLevel::Soft {
+                prefix_cache.trim_ram_to_latest();
+                mlx::clear_cache();
+            } else if lvl == PressureLevel::Hard {
+                prefix_cache.evict_ram();
+                mlx::clear_cache();
+                release_heap_memory();
+            }
+        }
+    }
+    mlx::clear_cache();
 }
 
 /// Returns true if persistent Hard pressure requires aborting the turn with retryable 503.

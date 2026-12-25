@@ -30,6 +30,7 @@ pub enum ChatFormat {
     Gemma,
     Phi3,
     Mistral,
+    DeepSeek,
 }
 
 enum TokenizerBackend {
@@ -353,6 +354,7 @@ impl Tokenizer {
             "<end_of_turn>",
             "<|end|>",
             "</s>",
+            "<｜end▁of▁sentence｜>",
         ] {
             if let Some(&id) = special_tokens.get(stop_tok) {
                 if !eos_ids.contains(&id) {
@@ -361,7 +363,14 @@ impl Tokenizer {
             }
         }
 
-        let im_end_id = ["<|im_end|>", "<|eot_id|>", "<end_of_turn>", "<|end|>", "</s>"]
+        let im_end_id = [
+            "<|im_end|>",
+            "<|eot_id|>",
+            "<end_of_turn>",
+            "<|end|>",
+            "<｜end▁of▁sentence｜>",
+            "</s>",
+        ]
             .iter()
             .find_map(|s| special_tokens.get(*s).copied())
             .or_else(|| eos_ids.first().copied())
@@ -383,6 +392,7 @@ impl Tokenizer {
 
         let bos_token = [
             "<|begin_of_text|>",
+            "<｜begin▁of▁sentence｜>",
             "<bos>",
             "<|startoftext|>",
             "<s>",
@@ -424,6 +434,11 @@ impl Tokenizer {
     }
 
     pub fn chat_format(&self, model_type: &str) -> ChatFormat {
+        if self.has_special("<｜User｜>") || self.has_special("<｜Assistant｜>")
+            || self.has_special("<｜begin▁of▁sentence｜>")
+        {
+            return ChatFormat::DeepSeek;
+        }
         if self.has_special("<|im_start|>") {
             return ChatFormat::ChatML;
         }
@@ -436,7 +451,11 @@ impl Tokenizer {
         if self.has_special("<|user|>") && self.has_special("<|end|>") {
             return ChatFormat::Phi3;
         }
-        if model_type == "mistral" || model_type == "mixtral" || self.has_special("[INST]") {
+        if model_type.starts_with("mistral")
+            || model_type.starts_with("ministral")
+            || model_type == "mixtral"
+            || self.has_special("[INST]")
+        {
             return ChatFormat::Mistral;
         }
         ChatFormat::ChatML
@@ -1040,6 +1059,46 @@ pub fn format_chat_prompt_for(
                     }
                 }
                 i += 1;
+            }
+        }
+        ChatFormat::DeepSeek => {
+            out.push_str(bos_token.unwrap_or("<｜begin▁of▁sentence｜>"));
+            if !sys_text.is_empty() {
+                out.push_str(&sys_text);
+            }
+            let mut i = start_idx;
+            while i < messages.len() {
+                let m = &messages[i];
+                match m.role.as_str() {
+                    "assistant" => {
+                        out.push_str("<｜Assistant｜>");
+                        append_assistant_body(&mut out, m);
+                        out.push_str("<｜end▁of▁sentence｜>");
+                    }
+                    "tool" => {
+                        out.push_str("<｜User｜>");
+                        while i < messages.len() && messages[i].role == "tool" {
+                            out.push_str("<tool_response>\n");
+                            out.push_str(&extract_text_content(&messages[i].content));
+                            out.push_str("\n</tool_response>\n");
+                            i += 1;
+                        }
+                        continue;
+                    }
+                    _ => {
+                        out.push_str("<｜User｜>");
+                        out.push_str(&extract_text_content(&m.content));
+                    }
+                }
+                i += 1;
+            }
+            out.push_str("<｜Assistant｜>");
+            if has_think_tokens {
+                if !enable_thinking {
+                    out.push_str("<think>\n\n</think>\n\n");
+                } else {
+                    out.push_str("<think>\n");
+                }
             }
         }
     }

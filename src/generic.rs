@@ -13,6 +13,8 @@ use std::path::Path;
 pub const SUPPORTED_GENERIC_TYPES: &[&str] = &[
     "llama",
     "mistral",
+    "mistral3",
+    "ministral3",
     "qwen2",
     "qwen2_moe",
     "qwen3",
@@ -694,10 +696,176 @@ impl GenericModel {
         };
         if let Some(cap) = self.final_softcap {
             logits = softcap(&logits.astype(Dtype::F32), cap);
-        } else {
-            logits = logits.astype(Dtype::F32);
         }
         Ok(Some(logits))
+    }
+
+    /// Batched 1-token decode across `B` concurrent sessions sharing one read of
+    /// all linear/MLP/lm_head weights while keeping each session's exact KV/conv cache.
+    /// Returns logits of shape `[B, vocab_size]`.
+    pub fn forward_decode_batch(
+        &mut self,
+        token_ids: &[i32],
+        caches: &mut [&mut ModelCache],
+    ) -> io::Result<Array> {
+        let b = token_ids.len() as i32;
+        if b == 0 {
+            return Err(bad("empty decode batch"));
+        }
+        if b == 1 {
+            let l = self
+                .forward(token_ids, caches[0], true)?
+                .ok_or_else(|| bad("missing logits"))?;
+            return Ok(l.reshape(&[1, self.vocab_size as i32]));
+        }
+
+        let ids = Array::from_i32_slice(token_ids, &[b, 1]);
+        let mut h = self.embed_tokens(&ids); // [b, 1, hidden]
+        let pasts: Vec<i32> = caches.iter().map(|c| c.seq_len() as i32).collect();
+
+        for (li, layer) in self.layers.iter().enumerate() {
+            let x = Array::fast_rms_norm(&h, Some(&layer.norm1), self.eps);
+            let mut r = match &layer.mixer {
+                Mixer::Attention {
+                    proj,
+                    o,
+                    q_norm,
+                    k_norm,
+                    rope_base,
+                    scale,
+                    attn_softcap,
+                } => {
+                    let (q_raw, k_raw, v_raw) = match proj {
+                        AttnProj::Split { q, k, v } => (q.apply(&x), k.apply(&x), v.apply(&x)),
+                        AttnProj::FusedQkv { qkv } => {
+                            let all = qkv.apply(&x);
+                            let q_dim = self.heads * self.head_dim;
+                            let kv_dim = self.kv_heads * self.head_dim;
+                            (
+                                all.slice(&[0, 0, 0], &[b, 1, q_dim]),
+                                all.slice(&[0, 0, q_dim], &[b, 1, q_dim + kv_dim]),
+                                all.slice(&[0, 0, q_dim + kv_dim], &[b, 1, q_dim + 2 * kv_dim]),
+                            )
+                        }
+                    };
+                    let mut qs_all = q_raw.reshape(&[b, 1, self.heads, self.head_dim]);
+                    let mut ks_all = k_raw.reshape(&[b, 1, self.kv_heads, self.head_dim]);
+                    let vs_all = v_raw
+                        .reshape(&[b, 1, self.kv_heads, self.head_dim])
+                        .transpose(&[0, 2, 1, 3]); // [b, kv_h, 1, d]
+                    if let Some(qn) = q_norm {
+                        qs_all = Array::fast_rms_norm(&qs_all, Some(qn), self.eps);
+                    }
+                    if let Some(kn) = k_norm {
+                        ks_all = Array::fast_rms_norm(&ks_all, Some(kn), self.eps);
+                    }
+                    let qs_all = qs_all.transpose(&[0, 2, 1, 3]); // [b, h, 1, d]
+                    let ks_all = ks_all.transpose(&[0, 2, 1, 3]); // [b, kv_h, 1, d]
+
+                    let mut slot_outs = Vec::with_capacity(b as usize);
+                    for bi in 0..b {
+                        let LayerCache::Full(ac) = &mut caches[bi as usize].layers[li] else {
+                            return Err(bad("cache/layer type mismatch"));
+                        };
+                        let qs = Array::fast_rope(
+                            &qs_all.slice(&[bi, 0, 0, 0], &[bi + 1, self.heads, 1, self.head_dim]),
+                            self.head_dim,
+                            false,
+                            *rope_base,
+                            1.0,
+                            pasts[bi as usize],
+                        );
+                        let ks = Array::fast_rope(
+                            &ks_all.slice(&[bi, 0, 0, 0], &[bi + 1, self.kv_heads, 1, self.head_dim]),
+                            self.head_dim,
+                            false,
+                            *rope_base,
+                            1.0,
+                            pasts[bi as usize],
+                        );
+                        let vs = vs_all.slice(&[bi, 0, 0, 0], &[bi + 1, self.kv_heads, 1, self.head_dim]);
+                        let (ks, vs) = ac.update_kv(&ks, &vs);
+                        let out = if let Some(cap) = attn_softcap {
+                            sdpa_softcap(&qs, &ks, &vs, *scale, *cap, 1, pasts[bi as usize])
+                        } else {
+                            Array::fast_sdpa(&qs, &ks, &vs, *scale, "", None)
+                        };
+                        slot_outs.push(
+                            out.transpose(&[0, 2, 1, 3])
+                                .reshape(&[1, 1, self.heads * self.head_dim]),
+                        );
+                    }
+                    let refs: Vec<&Array> = slot_outs.iter().collect();
+                    let cat = Array::concatenate(&refs, 0);
+                    o.apply(&cat)
+                }
+                Mixer::Conv {
+                    in_proj,
+                    out_proj,
+                    weight,
+                } => {
+                    let h3 = self.hidden;
+                    let bcx = in_proj.apply(&x); // [b, 1, 3*h]
+                    let b_gate = bcx.slice(&[0, 0, 0], &[b, 1, h3]);
+                    let c_gate = bcx.slice(&[0, 0, h3], &[b, 1, 2 * h3]);
+                    let x_val = bcx.slice(&[0, 0, 2 * h3], &[b, 1, 3 * h3]);
+                    let bx_all = b_gate.mul(&x_val); // [b, 1, h]
+                    let window = weight.dim(1) - 1;
+                    let mut slot_outs = Vec::with_capacity(b as usize);
+                    for bi in 0..b {
+                        let LayerCache::Linear(lc) = &mut caches[bi as usize].layers[li] else {
+                            return Err(bad("cache/layer type mismatch"));
+                        };
+                        let bx = bx_all.slice(&[bi, 0, 0], &[bi + 1, 1, h3]);
+                        let prev = match &lc.conv_state {
+                            Some(p) => p.clone(),
+                            None => Array::zeros(&[1, window, h3], bx.dtype()),
+                        };
+                        let full = Array::concatenate(&[&prev, &bx], 1);
+                        let len = full.dim(1);
+                        lc.conv_state = Some(full.slice(&[0, len - window, 0], &[1, len, h3]));
+                        slot_outs.push(Array::conv1d(&full, weight, 1, 0, 1, h3));
+                    }
+                    let refs: Vec<&Array> = slot_outs.iter().collect();
+                    let y_all = Array::concatenate(&refs, 0);
+                    out_proj.apply(&c_gate.mul(&y_all))
+                }
+            };
+            if let Some(pan) = &layer.post_attn_norm {
+                r = Array::fast_rms_norm(&r, Some(pan), self.eps);
+            }
+            h = h.add(&r);
+
+            let x2 = Array::fast_rms_norm(&h, Some(&layer.norm2), self.eps);
+            let mut ff = eval_mlp(&layer.mlp, &x2);
+            if let Some(pfn) = &layer.post_ffn_norm {
+                ff = Array::fast_rms_norm(&ff, Some(pfn), self.eps);
+            }
+            h = h.add(&ff);
+        }
+
+        for (bi, &tok) in token_ids.iter().enumerate() {
+            caches[bi].tokens.push(tok);
+        }
+
+        let last = Array::fast_rms_norm(&h, Some(&self.norm), self.eps); // [b, 1, hidden]
+        let mut logits = match (&self.head, &self.embed.scales) {
+            (Some(head), _) => head.apply(&last),
+            (None, Some(s)) => Array::quantized_matmul(
+                &last,
+                &self.embed.w,
+                s,
+                self.embed.biases.as_ref(),
+                true,
+                self.embed.quant.group,
+                self.embed.quant.bits,
+            ),
+            (None, None) => last.matmul(&self.embed.w.transpose(&[1, 0])),
+        };
+        if let Some(cap) = self.final_softcap {
+            logits = softcap(&logits.astype(Dtype::F32), cap);
+        }
+        Ok(logits.reshape(&[b, self.vocab_size as i32]))
     }
 }
 
