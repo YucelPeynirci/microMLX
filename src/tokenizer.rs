@@ -440,7 +440,14 @@ pub fn parse_tool_calls(text: &str) -> (String, Vec<ToolCallMsg>) {
 }
 
 fn parse_json_tool_call(body: &str) -> Option<(String, String)> {
-    let val = serde_json::from_str::<serde_json::Value>(body).ok()?;
+    let trimmed = body.trim();
+    let json_str = if let Some(rest) = trimmed.strip_prefix("```") {
+        let rest = rest.split_once('\n').map(|(_, after)| after).unwrap_or(rest);
+        rest.strip_suffix("```").unwrap_or(rest).trim()
+    } else {
+        trimmed
+    };
+    let val = serde_json::from_str::<serde_json::Value>(json_str).ok()?;
     let name = val.get("name")?.as_str()?.to_string();
     let args = match val.get("arguments") {
         Some(serde_json::Value::String(s)) => s.clone(),
@@ -511,6 +518,13 @@ mod tests {
         assert_eq!(calls.len(), 1);
         assert_eq!(calls[0].function.name, "read_file");
         assert_eq!(calls[0].function.arguments, "{\"path\":\"a.rs\"}");
+
+        let fenced = "<tool_call>\n```json\n{\"name\": \"read\", \"arguments\": {\"path\": \"b.rs\"}}\n```\n</tool_call>";
+        let (fenced_text, fenced_calls) = parse_tool_calls(fenced);
+        assert!(fenced_text.is_empty());
+        assert_eq!(fenced_calls.len(), 1);
+        assert_eq!(fenced_calls[0].function.name, "read");
+        assert_eq!(fenced_calls[0].function.arguments, "{\"path\":\"b.rs\"}");
     }
 
     #[test]

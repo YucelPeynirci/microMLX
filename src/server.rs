@@ -840,10 +840,12 @@ fn handle_job(
         if next_u32 == tokenizer.think_end_id {
             in_think = false;
             recent_tokens.clear();
+            utf8_buf.clear();
         } else if next_u32 == tokenizer.think_start_id {
             if !think_closed_by_budget {
                 in_think = true;
                 recent_tokens.clear();
+                utf8_buf.clear();
             }
         } else {
             recent_tokens.push(next_id);
