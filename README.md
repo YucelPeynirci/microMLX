@@ -12,6 +12,8 @@ Originally built for [Mocal](https://github.com/YucelPeynirci/Mocal).
   - Zero-RAM `mmap` / `pread` Per-Layer Embeddings (PLE) n-gram hash table lookups across sharded quantized SafeTensors + causal dilated `conv1d` + sigmoid-gated projection
   - Hybrid layers: GatedDeltaNet linear attention and FullAttention with Query-Shared Attention (QSA) + partial RoPE
   - Routed SwitchMLP + shared expert
+- **Experimental General MLX Model Support (`src/generic.rs`, `src/tokenizer.rs`):**
+  - Unverified experimental server-mode support for common MLX SafeTensors checkpoints with `tokenizer.json`: `llama`, `mistral`, `qwen2`, `qwen2_moe`, `qwen3`, `qwen3_moe`, `gemma2`, `gemma3`/`gemma3_text`, `lfm2`, `mixtral`, and `phi3` (including SwitchMLP MoE via `gather_qmm`, `text_config` VLM text backbones, and ChatML / Llama 3 / Gemma / Phi-3 / Mistral chat templates). Only `qwen4_moe` is verified as Mocal's default architecture.
 - **Bounded MoE Expert Offload (`src/experts.rs`):** Per-layer LRFU slot pool (`32..256` slots) with GPU-side sorted `gather_qmm` prefill and in-place unified-memory slot updates directly from read-only SafeTensors shards.
 - **Live Memory & Pressure Adaptation (`src/memory.rs`):** Samples live macOS available headroom (`host_statistics64`), kernel VM pressure (`kern.memorystatus_vm_pressure_level`), and swap usage (`vm.swapusage`) with admission checks, an in-generation relief ladder, idle cache trimming, and hysteresis-gated expert growth.
 - **RAM + Bounded SSD Prefix Cache (`src/kv_cache.rs`):** Snapshots attention KV, GatedDeltaNet recurrent, and PLE states at chat turn boundaries in RAM and on disk with LRU eviction (`--ssd-cache-dir`, `--ssd-max-gb`).

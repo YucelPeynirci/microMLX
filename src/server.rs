@@ -1,7 +1,8 @@
 //! OpenAI-compatible HTTP/SSE server + dedicated single-engine worker with live
 //! memory pressure relief, expert slot adaptation, SSD prefix caching, and telemetry.
 
-use crate::kv_cache::PrefixCache;
+use crate::generic::GenericModel;
+use crate::kv_cache::{ModelCache, PrefixCache};
 use crate::memory::{
     initial_expert_slots, target_expert_slots, MemoryMonitor, MemorySample, PressureLevel,
     ReliefAction, ReliefLadder, GIB, MIN_EXPERT_SLOTS,
@@ -9,7 +10,7 @@ use crate::memory::{
 use crate::mlx::{self, Array};
 use crate::qwen4::Qwen4Model;
 use crate::tokenizer::{
-    format_chat_prompt, parse_tool_calls_with_schema, ChatMessage, Tokenizer, ToolCallMsg,
+    format_chat_prompt_for, parse_tool_calls_with_schema, ChatMessage, Tokenizer, ToolCallMsg,
 };
 
 use axum::extract::State;
@@ -376,6 +377,100 @@ fn flush_telemetry(path: Option<&PathBuf>, rec: &TelemetryRecord) {
     }
 }
 
+enum EngineModel {
+    Qwen4(Qwen4Model),
+    Generic(GenericModel),
+}
+
+impl EngineModel {
+    fn load(model_dir: &std::path::Path, initial_slots: usize) -> std::io::Result<Self> {
+        let cfg_text = std::fs::read_to_string(model_dir.join("config.json"))?;
+        let cfg: serde_json::Value = serde_json::from_str(&cfg_text)
+            .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
+        let mt = cfg["text_config"]["model_type"]
+            .as_str()
+            .or_else(|| cfg["model_type"].as_str())
+            .unwrap_or("qwen4_moe");
+        if mt == "qwen4_moe" || mt == "qwen4_moe_text" {
+            Ok(Self::Qwen4(Qwen4Model::load(model_dir, initial_slots)?))
+        } else {
+            Ok(Self::Generic(GenericModel::load(model_dir)?))
+        }
+    }
+
+    fn model_type(&self) -> &str {
+        match self {
+            Self::Qwen4(_) => "qwen4_moe",
+            Self::Generic(g) => &g.model_type,
+        }
+    }
+
+    fn max_position_embeddings(&self) -> usize {
+        match self {
+            Self::Qwen4(m) => m.config.max_position_embeddings,
+            Self::Generic(g) => g.max_position_embeddings,
+        }
+    }
+
+    fn vocab_size(&self) -> usize {
+        match self {
+            Self::Qwen4(m) => m.config.vocab_size,
+            Self::Generic(g) => g.vocab_size,
+        }
+    }
+
+    fn num_experts(&self) -> usize {
+        match self {
+            Self::Qwen4(m) => m.config.num_experts,
+            Self::Generic(_) => 0,
+        }
+    }
+
+    fn supports_expert_offload(&self) -> bool {
+        matches!(self, Self::Qwen4(_))
+    }
+
+    fn current_expert_slots(&self) -> usize {
+        match self {
+            Self::Qwen4(m) => m.current_expert_slots(),
+            Self::Generic(_) => 0,
+        }
+    }
+
+    fn bytes_per_slot_all_layers(&self) -> u64 {
+        match self {
+            Self::Qwen4(m) => m.bytes_per_slot_all_layers(),
+            Self::Generic(_) => 0,
+        }
+    }
+
+    fn resize_experts(&mut self, new_slots: usize) -> std::io::Result<()> {
+        match self {
+            Self::Qwen4(m) => m.resize_experts(new_slots),
+            Self::Generic(_) => Ok(()),
+        }
+    }
+
+    fn make_cache(&self) -> ModelCache {
+        match self {
+            Self::Qwen4(m) => m.make_cache(),
+            Self::Generic(g) => g.make_cache(),
+        }
+    }
+
+    fn forward(
+        &mut self,
+        token_ids: &[i32],
+        cache: &mut ModelCache,
+        compute_logits: bool,
+    ) -> std::io::Result<Option<Array>> {
+        match self {
+            Self::Qwen4(m) => m.forward(token_ids, cache, compute_logits),
+            Self::Generic(g) => g.forward(token_ids, cache, compute_logits),
+        }
+    }
+}
+
 /// Start the inference worker thread and Axum HTTP server.
 pub async fn run_server(cfg: EngineConfig) -> Result<(), Box<dyn std::error::Error>> {
     let mlx_ver = mlx::version();
@@ -408,14 +503,15 @@ pub async fn run_server(cfg: EngineConfig) -> Result<(), Box<dyn std::error::Err
                 return;
             }
         };
-        let mut model: Option<Qwen4Model> = match Qwen4Model::load(&worker_cfg.model_dir, initial_slots) {
-            Ok(m) => Some(m),
-            Err(e) => {
-                let _ = ready_tx.send(Err(format!("model load failed: {e}")));
-                return;
-            }
-        };
-        let max_ctx = model.as_ref().unwrap().config.max_position_embeddings;
+        let mut model: Option<EngineModel> =
+            match EngineModel::load(&worker_cfg.model_dir, initial_slots) {
+                Ok(m) => Some(m),
+                Err(e) => {
+                    let _ = ready_tx.send(Err(format!("model load failed: {e}")));
+                    return;
+                }
+            };
+        let max_ctx = model.as_ref().unwrap().max_position_embeddings();
         expert_slots_worker.store(model.as_ref().unwrap().current_expert_slots(), Ordering::Relaxed);
         let _ = ready_tx.send(Ok((max_ctx, model.as_ref().unwrap().current_expert_slots())));
 
@@ -473,12 +569,12 @@ pub async fn run_server(cfg: EngineConfig) -> Result<(), Box<dyn std::error::Err
                         if level == PressureLevel::Normal {
                             idle_ladder.reset();
                             if let Some(m) = model.as_mut() {
-                                if monitor.growth_allowed(now) {
+                                if m.supports_expert_offload() && monitor.growth_allowed(now) {
                                     let target = target_expert_slots(
                                         sample,
                                         m.current_expert_slots(),
                                         m.bytes_per_slot_all_layers(),
-                                        m.config.num_experts,
+                                        m.num_experts(),
                                         true,
                                         worker_cfg.pinned_expert_slots,
                                     );
@@ -523,7 +619,7 @@ pub async fn run_server(cfg: EngineConfig) -> Result<(), Box<dyn std::error::Err
                     256,
                     worker_cfg.pinned_expert_slots,
                 );
-                match Qwen4Model::load(&worker_cfg.model_dir, reload_slots) {
+                match EngineModel::load(&worker_cfg.model_dir, reload_slots) {
                     Ok(m) => {
                         expert_slots_worker.store(m.current_expert_slots(), Ordering::Relaxed);
                         model = Some(m);
@@ -605,7 +701,7 @@ async fn shutdown_signal() {
 
 #[allow(clippy::too_many_arguments)]
 fn handle_job(
-    model: &mut Qwen4Model,
+    model: &mut EngineModel,
     tokenizer: &Tokenizer,
     prefix_cache: &mut PrefixCache,
     monitor: &mut MemoryMonitor,
@@ -625,7 +721,10 @@ fn handle_job(
     if level == PressureLevel::Hard {
         mlx::clear_cache();
         prefix_cache.evict_ram();
-        if cfg.pinned_expert_slots.is_none() && model.current_expert_slots() > MIN_EXPERT_SLOTS {
+        if model.supports_expert_offload()
+            && cfg.pinned_expert_slots.is_none()
+            && model.current_expert_slots() > MIN_EXPERT_SLOTS
+        {
             let _ = model.resize_experts(MIN_EXPERT_SLOTS);
             expert_slots_atomic.store(model.current_expert_slots(), Ordering::Relaxed);
         }
@@ -637,13 +736,13 @@ fn handle_job(
             ));
             return;
         }
-    } else {
+    } else if model.supports_expert_offload() {
         // Demand-driven expert slot sizing at request start (shrink immediately, grow after cooldown).
         let target = target_expert_slots(
             sample,
             model.current_expert_slots(),
             model.bytes_per_slot_all_layers(),
-            model.config.num_experts,
+            model.num_experts(),
             monitor.growth_allowed(now),
             cfg.pinned_expert_slots,
         );
@@ -658,11 +757,15 @@ fn handle_job(
         return;
     }
 
-    let enable_thinking = should_enable_thinking(&job.req);
-    let prompt_str = format_chat_prompt(
+    let enable_thinking = tokenizer.has_think_tokens && should_enable_thinking(&job.req);
+    let chat_format = tokenizer.chat_format(model.model_type());
+    let prompt_str = format_chat_prompt_for(
         &job.req.messages,
         job.req.tools.as_deref(),
         enable_thinking,
+        chat_format,
+        tokenizer.has_think_tokens,
+        tokenizer.bos_token.as_deref(),
     );
     let prompt_tokens = tokenizer.encode(&prompt_str);
     let prompt_len = prompt_tokens.len();
@@ -678,7 +781,7 @@ fn handle_job(
         .max_completion_tokens
         .or(job.req.max_tokens)
         .unwrap_or(DEFAULT_MAX_NEW_TOKENS)
-        .min(model.config.max_position_embeddings.saturating_sub(prompt_len).max(1));
+        .min(model.max_position_embeddings().saturating_sub(prompt_len).max(1));
     let temperature = job.req.temperature.unwrap_or(0.0);
     let top_p = job.req.top_p.unwrap_or(1.0);
 
@@ -747,7 +850,9 @@ fn handle_job(
     // Larger prefill chunks amortize expert reloads when running below full residency,
     // while keeping chunks <= 2048 so mid-prefill cancellation and live memory pressure
     // checks stay responsive.
-    let prefill_chunk = if model.current_expert_slots() < model.config.num_experts {
+    let prefill_chunk = if model.supports_expert_offload()
+        && model.current_expert_slots() < model.num_experts()
+    {
         if sample.available_bytes >= 8 * GIB && sample.kernel_pressure < 2 {
             2048
         } else {
@@ -892,7 +997,7 @@ fn handle_job(
 
         // Single fused GPU evaluation: `logits` is still lazy from the previous
         // `model.forward()`, so `argmax` / top-K executes in the same eval roundtrip.
-        let logits_1d = logits.reshape(&[model.config.vocab_size as i32]);
+        let logits_1d = logits.reshape(&[model.vocab_size() as i32]);
         let mut next_id = sample_token(&logits_1d, temperature, top_p);
         if next_id < 0 || tokenizer.is_eos(next_id as u32) {
             finish_reason = "stop".to_string();
@@ -901,21 +1006,26 @@ fn handle_job(
         // Only break genuinely degenerate repetition loops inside `<think>` (no
         // artificial token budget), so deep analysis can think as long as needed.
         let think_looping = in_think
+            && tokenizer.has_think_tokens
             && think_tokens >= 64
             && (detect_repetition_loop(&recent_tokens, 1, 4, 8)
                 || detect_repetition_loop(&recent_tokens, 5, 64, 4));
-        if in_think && next_id as u32 != tokenizer.think_end_id && think_looping {
+        if in_think
+            && tokenizer.has_think_tokens
+            && next_id as u32 != tokenizer.think_end_id
+            && think_looping
+        {
             next_id = tokenizer.think_end_id as i32;
             think_closed_by_loop = true;
         }
         completion_tokens += 1;
 
         let next_u32 = next_id as u32;
-        if next_u32 == tokenizer.think_end_id {
+        if tokenizer.has_think_tokens && next_u32 == tokenizer.think_end_id {
             in_think = false;
             recent_tokens.clear();
             utf8_buf.clear();
-        } else if next_u32 == tokenizer.think_start_id {
+        } else if tokenizer.has_think_tokens && next_u32 == tokenizer.think_start_id {
             if !think_closed_by_loop {
                 in_think = true;
                 recent_tokens.clear();
@@ -1097,7 +1207,7 @@ fn handle_job(
 fn apply_relief(
     ladder: &mut ReliefLadder,
     level: PressureLevel,
-    model: &mut Qwen4Model,
+    model: &mut EngineModel,
     prefix_cache: &mut PrefixCache,
     experts_pinned: bool,
     expert_slots_atomic: &AtomicUsize,
@@ -1105,7 +1215,7 @@ fn apply_relief(
     match ladder.step(
         level,
         model.current_expert_slots(),
-        experts_pinned,
+        experts_pinned || !model.supports_expert_offload(),
         Instant::now(),
     ) {
         ReliefAction::None => false,

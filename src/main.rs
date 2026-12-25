@@ -2,6 +2,7 @@ mod batch;
 mod bpe;
 mod dense;
 mod experts;
+mod generic;
 mod kv_cache;
 mod memory;
 mod mlx;

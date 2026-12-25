@@ -23,20 +23,150 @@ struct AddedToken {
     special: bool,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ChatFormat {
+    ChatML,
+    Llama3,
+    Gemma,
+    Phi3,
+    Mistral,
+}
+
+enum TokenizerBackend {
+    Tiktoken {
+        encoder: HashMap<Vec<u8>, u32>,
+        decoder: Vec<Vec<u8>>,
+        pretokenize: Regex,
+    },
+    HfBpe {
+        ids: HashMap<Vec<u8>, u32>,
+        bytes: HashMap<u32, Vec<u8>>,
+        merges: HashMap<(Vec<u8>, Vec<u8>), u32>,
+        split: Option<Regex>,
+        metaspace: bool,
+    },
+}
+
 pub struct Tokenizer {
-    encoder: HashMap<Vec<u8>, u32>,
-    decoder: Vec<Vec<u8>>,
+    backend: TokenizerBackend,
     special_by_id: HashMap<u32, String>,
     special_list: Vec<(String, u32)>,
-    pretokenize: Regex,
     pub im_end_id: u32,
     pub eos_ids: Vec<u32>,
     pub think_start_id: u32,
     pub think_end_id: u32,
+    pub has_think_tokens: bool,
+    pub bos_token: Option<String>,
+}
+
+fn gpt2_char_to_byte() -> HashMap<char, u8> {
+    let mut m = HashMap::with_capacity(256);
+    let mut extra = 0u32;
+    for b in 0u32..256 {
+        let printable =
+            (33..=126).contains(&b) || (161..=172).contains(&b) || (174..=255).contains(&b);
+        let c = if printable {
+            b
+        } else {
+            extra += 1;
+            255 + extra
+        };
+        m.insert(char::from_u32(c).unwrap(), b as u8);
+    }
+    m
+}
+
+fn decode_hf_token(tok: &str, metaspace: bool, byte_table: &HashMap<char, u8>) -> Vec<u8> {
+    if metaspace {
+        // SentencePiece byte fallback tokens like `<0x0A>`.
+        if tok.len() == 6 && tok.starts_with("<0x") && tok.ends_with('>') {
+            if let Ok(b) = u8::from_str_radix(&tok[3..5], 16) {
+                return vec![b];
+            }
+        }
+        return tok.replace('▁', " ").into_bytes();
+    }
+    tok.chars()
+        .filter_map(|c| byte_table.get(&c).copied())
+        .collect()
+}
+
+fn extract_hf_split_regex(pre: &serde_json::Value) -> Option<Regex> {
+    if pre.is_null() {
+        return None;
+    }
+    let parts = pre["pretokenizers"]
+        .as_array()
+        .cloned()
+        .unwrap_or_else(|| vec![pre.clone()]);
+    for p in &parts {
+        if let Some(pat) = p["pattern"]["Regex"].as_str() {
+            if let Ok(r) = Regex::new(pat) {
+                return Some(r);
+            }
+        }
+        if let Some(nested) = p["pretokenizers"].as_array() {
+            for np in nested {
+                if let Some(pat) = np["pattern"]["Regex"].as_str() {
+                    if let Ok(r) = Regex::new(pat) {
+                        return Some(r);
+                    }
+                }
+            }
+        }
+    }
+    None
+}
+
+fn collect_config_eos_ids(model_dir: &Path) -> Vec<u32> {
+    let mut eos = Vec::new();
+    for fname in ["config.json", "generation_config.json"] {
+        let Ok(text) = std::fs::read_to_string(model_dir.join(fname)) else {
+            continue;
+        };
+        let Ok(v) = serde_json::from_str::<serde_json::Value>(&text) else {
+            continue;
+        };
+        for root in [&v, &v["text_config"]] {
+            match &root["eos_token_id"] {
+                serde_json::Value::Array(arr) => {
+                    for x in arr {
+                        if let Some(id) = x.as_u64() {
+                            if !eos.contains(&(id as u32)) {
+                                eos.push(id as u32);
+                            }
+                        }
+                    }
+                }
+                serde_json::Value::Number(n) => {
+                    if let Some(id) = n.as_u64() {
+                        if !eos.contains(&(id as u32)) {
+                            eos.push(id as u32);
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    eos
 }
 
 impl Tokenizer {
     pub fn load(model_dir: &Path) -> io::Result<Self> {
+        if model_dir.join("tiktoken.model").exists() {
+            return Self::load_tiktoken(model_dir);
+        }
+        if model_dir.join("tokenizer.json").exists() {
+            return Self::load_hf_json(model_dir);
+        }
+        Err(io::Error::new(
+            io::ErrorKind::NotFound,
+            "model directory has neither tiktoken.model nor tokenizer.json",
+        ))
+    }
+
+    fn load_tiktoken(model_dir: &Path) -> io::Result<Self> {
         let cfg_text = std::fs::read_to_string(model_dir.join("tokenizer_config.json"))?;
         let cfg: TokenizerConfig = serde_json::from_str(&cfg_text)
             .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
@@ -87,7 +217,6 @@ impl Tokenizer {
             .iter()
             .map(|(k, &v)| (k.clone(), v))
             .collect();
-        // Match longest special token first.
         special_list.sort_by(|a, b| b.0.len().cmp(&a.0.len()));
 
         let im_end_id = *special_tokens.get("<|im_end|>").unwrap_or(&248046);
@@ -96,28 +225,211 @@ impl Tokenizer {
         let think_end_id = *special_tokens.get("</think>").unwrap_or(&248069);
 
         Ok(Self {
-            encoder,
-            decoder,
+            backend: TokenizerBackend::Tiktoken {
+                encoder,
+                decoder,
+                pretokenize,
+            },
             special_by_id,
             special_list,
-            pretokenize,
             im_end_id,
             eos_ids: vec![im_end_id, eot_id],
             think_start_id,
             think_end_id,
+            has_think_tokens: true,
+            bos_token: None,
         })
+    }
+
+    fn load_hf_json(model_dir: &Path) -> io::Result<Self> {
+        let bad = |e: String| io::Error::new(io::ErrorKind::InvalidData, e);
+        let raw_json = std::fs::read_to_string(model_dir.join("tokenizer.json"))?;
+        let v: serde_json::Value = serde_json::from_str(&raw_json).map_err(|e| bad(e.to_string()))?;
+
+        let vocab_obj = v["model"]["vocab"]
+            .as_object()
+            .ok_or_else(|| bad("tokenizer.json missing model.vocab".into()))?;
+        let decoder_str = v["decoder"].to_string();
+        let pre_str = v["pre_tokenizer"].to_string();
+        let has_byte_level =
+            decoder_str.contains("ByteLevel") || pre_str.contains("ByteLevel") || vocab_obj.contains_key("Ġ");
+        let metaspace = !has_byte_level
+            && (decoder_str.contains("Metaspace")
+                || decoder_str.contains("Replace")
+                || pre_str.contains("Metaspace")
+                || vocab_obj.keys().any(|k| k.starts_with('▁')));
+
+        let byte_table = gpt2_char_to_byte();
+        let mut ids = HashMap::with_capacity(vocab_obj.len());
+        let mut bytes = HashMap::with_capacity(vocab_obj.len());
+        for (tok, id_val) in vocab_obj {
+            let Some(id) = id_val.as_u64() else { continue };
+            let id = id as u32;
+            let decoded = decode_hf_token(tok, metaspace, &byte_table);
+            bytes.insert(id, decoded.clone());
+            // For metaspace BPE, keep the raw UTF-8 token bytes (with `▁`) in `ids`
+            // so BPE merges operate on `▁` pieces consistently.
+            let key = if metaspace {
+                if tok.len() == 6 && tok.starts_with("<0x") && tok.ends_with('>') {
+                    decoded
+                } else {
+                    tok.as_bytes().to_vec()
+                }
+            } else {
+                decoded
+            };
+            ids.entry(key).or_insert(id);
+        }
+
+        let mut merges = HashMap::new();
+        if let Some(arr) = v["model"]["merges"].as_array() {
+            for (rank, m) in arr.iter().enumerate() {
+                let pair = match m {
+                    serde_json::Value::String(s) => s.split_once(' '),
+                    serde_json::Value::Array(a) if a.len() >= 2 => {
+                        a[0].as_str().zip(a[1].as_str())
+                    }
+                    _ => None,
+                };
+                if let Some((a, b)) = pair {
+                    let ka = if metaspace {
+                        a.as_bytes().to_vec()
+                    } else {
+                        decode_hf_token(a, false, &byte_table)
+                    };
+                    let kb = if metaspace {
+                        b.as_bytes().to_vec()
+                    } else {
+                        decode_hf_token(b, false, &byte_table)
+                    };
+                    merges.insert((ka, kb), rank as u32);
+                }
+            }
+        }
+
+        let mut special_tokens = HashMap::new();
+        let mut special_by_id = HashMap::new();
+        for t in v["added_tokens"].as_array().into_iter().flatten() {
+            if let (Some(s), Some(id)) = (t["content"].as_str(), t["id"].as_u64()) {
+                let id = id as u32;
+                special_tokens.insert(s.to_string(), id);
+                special_by_id.insert(id, s.to_string());
+                bytes.insert(id, s.as_bytes().to_vec());
+            }
+        }
+        if let Ok(cfg_text) = std::fs::read_to_string(model_dir.join("tokenizer_config.json")) {
+            if let Ok(cfg) = serde_json::from_str::<TokenizerConfig>(&cfg_text) {
+                for (id_s, tok) in cfg.added_tokens_decoder {
+                    if let Ok(id) = id_s.parse::<u32>() {
+                        special_tokens.entry(tok.content.clone()).or_insert(id);
+                        special_by_id.entry(id).or_insert(tok.content);
+                        let _ = tok.special;
+                    }
+                }
+            }
+        }
+
+        let mut special_list: Vec<(String, u32)> = special_tokens
+            .iter()
+            .map(|(k, &v)| (k.clone(), v))
+            .collect();
+        special_list.sort_by(|a, b| b.0.len().cmp(&a.0.len()));
+
+        let mut eos_ids = collect_config_eos_ids(model_dir);
+        for stop_tok in [
+            "<|im_end|>",
+            "<|endoftext|>",
+            "<|eot_id|>",
+            "<end_of_turn>",
+            "<|end|>",
+            "</s>",
+        ] {
+            if let Some(&id) = special_tokens.get(stop_tok) {
+                if !eos_ids.contains(&id) {
+                    eos_ids.push(id);
+                }
+            }
+        }
+
+        let im_end_id = ["<|im_end|>", "<|eot_id|>", "<end_of_turn>", "<|end|>", "</s>"]
+            .iter()
+            .find_map(|s| special_tokens.get(*s).copied())
+            .or_else(|| eos_ids.first().copied())
+            .unwrap_or(u32::MAX);
+
+        let think_start = special_tokens.get("<think>").copied();
+        let think_end = special_tokens.get("</think>").copied();
+        let has_think_tokens = think_start.is_some() && think_end.is_some();
+
+        let bos_token = [
+            "<|begin_of_text|>",
+            "<bos>",
+            "<|startoftext|>",
+            "<s>",
+        ]
+        .iter()
+        .find(|&&s| special_tokens.contains_key(s))
+        .map(|s| (*s).to_string());
+
+        let split = if metaspace {
+            None
+        } else {
+            extract_hf_split_regex(&v["pre_tokenizer"]).or_else(|| {
+                Regex::new(r"(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?[\p{L}\p{M}]+|\p{N}| ?[^\s\p{L}\p{M}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+").ok()
+            })
+        };
+
+        Ok(Self {
+            backend: TokenizerBackend::HfBpe {
+                ids,
+                bytes,
+                merges,
+                split,
+                metaspace,
+            },
+            special_by_id,
+            special_list,
+            im_end_id,
+            eos_ids,
+            think_start_id: think_start.unwrap_or(u32::MAX),
+            think_end_id: think_end.unwrap_or(u32::MAX),
+            has_think_tokens,
+            bos_token,
+        })
+    }
+
+    pub fn has_special(&self, tok: &str) -> bool {
+        self.special_list.iter().any(|(s, _)| s == tok)
+    }
+
+    pub fn chat_format(&self, model_type: &str) -> ChatFormat {
+        if self.has_special("<|im_start|>") {
+            return ChatFormat::ChatML;
+        }
+        if self.has_special("<|start_header_id|>") {
+            return ChatFormat::Llama3;
+        }
+        if self.has_special("<start_of_turn>") || model_type.starts_with("gemma") {
+            return ChatFormat::Gemma;
+        }
+        if self.has_special("<|user|>") && self.has_special("<|end|>") {
+            return ChatFormat::Phi3;
+        }
+        if model_type == "mistral" || model_type == "mixtral" || self.has_special("[INST]") {
+            return ChatFormat::Mistral;
+        }
+        ChatFormat::ChatML
     }
 
     pub fn is_eos(&self, id: u32) -> bool {
         self.eos_ids.contains(&id)
     }
 
-    /// Encode text allowing special tokens (used for formatted ChatML prompts).
+    /// Encode text allowing special tokens (used for formatted chat prompts).
     pub fn encode(&self, text: &str) -> Vec<i32> {
         let mut out = Vec::new();
         let mut rest = text;
         while !rest.is_empty() {
-            // Find earliest special token occurrence.
             let mut earliest: Option<(usize, usize, u32)> = None;
             for (tok, id) in &self.special_list {
                 if let Some(pos) = rest.find(tok.as_str()) {
@@ -151,81 +463,46 @@ impl Tokenizer {
     }
 
     fn encode_ordinary(&self, text: &str, out: &mut Vec<i32>) {
-        let mut pos = 0;
-        while pos < text.len() {
-            match self.pretokenize.find_from_pos(text, pos) {
-                Ok(Some(m)) => {
-                    if m.start() > pos {
-                        self.bpe_piece(text[pos..m.start()].as_bytes(), out);
+        match &self.backend {
+            TokenizerBackend::Tiktoken {
+                encoder,
+                pretokenize,
+                ..
+            } => {
+                let mut pos = 0;
+                while pos < text.len() {
+                    match pretokenize.find_from_pos(text, pos) {
+                        Ok(Some(m)) => {
+                            if m.start() > pos {
+                                tiktoken_bpe_piece(encoder, text[pos..m.start()].as_bytes(), out);
+                            }
+                            tiktoken_bpe_piece(encoder, m.as_str().as_bytes(), out);
+                            pos = m.end();
+                        }
+                        _ => {
+                            tiktoken_bpe_piece(encoder, text[pos..].as_bytes(), out);
+                            break;
+                        }
                     }
-                    self.bpe_piece(m.as_str().as_bytes(), out);
-                    pos = m.end();
-                }
-                _ => {
-                    self.bpe_piece(text[pos..].as_bytes(), out);
-                    break;
                 }
             }
-        }
-    }
-
-    fn bpe_piece(&self, piece: &[u8], out: &mut Vec<i32>) {
-        if piece.is_empty() {
-            return;
-        }
-        if let Some(&id) = self.encoder.get(piece) {
-            out.push(id as i32);
-            return;
-        }
-        if piece.len() == 1 {
-            if let Some(&id) = self.encoder.get(piece) {
-                out.push(id as i32);
-            }
-            return;
-        }
-
-        // Standard tiktoken byte-pair merge loop.
-        let mut parts: Vec<(usize, u32)> = Vec::with_capacity(piece.len() + 1);
-        for i in 0..piece.len() {
-            parts.push((i, u32::MAX));
-        }
-        parts.push((piece.len(), u32::MAX));
-
-        let get_rank = |parts: &[(usize, u32)], i: usize| -> u32 {
-            if i + 2 >= parts.len() {
-                return u32::MAX;
-            }
-            let span = &piece[parts[i].0..parts[i + 2].0];
-            self.encoder.get(span).copied().unwrap_or(u32::MAX)
-        };
-
-        for i in 0..parts.len().saturating_sub(2) {
-            parts[i].1 = get_rank(&parts, i);
-        }
-
-        loop {
-            let mut min_rank = u32::MAX;
-            let mut min_idx = 0;
-            for i in 0..parts.len().saturating_sub(2) {
-                if parts[i].1 < min_rank {
-                    min_rank = parts[i].1;
-                    min_idx = i;
+            TokenizerBackend::HfBpe {
+                ids,
+                merges,
+                split,
+                metaspace,
+                ..
+            } => {
+                if *metaspace {
+                    let replaced = text.replace(' ', "▁");
+                    hf_bpe_piece_chars(ids, merges, &replaced, out);
+                } else if let Some(re) = split {
+                    for m in re.find_iter(text).flatten() {
+                        hf_bpe_piece_bytes(ids, merges, m.as_str().as_bytes(), out);
+                    }
+                } else {
+                    hf_bpe_piece_bytes(ids, merges, text.as_bytes(), out);
                 }
-            }
-            if min_rank == u32::MAX {
-                break;
-            }
-            parts.remove(min_idx + 1);
-            parts[min_idx].1 = get_rank(&parts, min_idx);
-            if min_idx > 0 {
-                parts[min_idx - 1].1 = get_rank(&parts, min_idx - 1);
-            }
-        }
-
-        for i in 0..parts.len().saturating_sub(1) {
-            let span = &piece[parts[i].0..parts[i + 1].0];
-            if let Some(&id) = self.encoder.get(span) {
-                out.push(id as i32);
             }
         }
     }
@@ -234,7 +511,14 @@ impl Tokenizer {
         if let Some(s) = self.special_by_id.get(&id) {
             return s.as_bytes().to_vec();
         }
-        self.decoder.get(id as usize).cloned().unwrap_or_default()
+        match &self.backend {
+            TokenizerBackend::Tiktoken { decoder, .. } => {
+                decoder.get(id as usize).cloned().unwrap_or_default()
+            }
+            TokenizerBackend::HfBpe { bytes, .. } => {
+                bytes.get(&id).cloned().unwrap_or_default()
+            }
+        }
     }
 
     #[allow(dead_code)]
@@ -246,6 +530,136 @@ impl Tokenizer {
             }
         }
         String::from_utf8_lossy(&buf).into_owned()
+    }
+}
+
+fn tiktoken_bpe_piece(encoder: &HashMap<Vec<u8>, u32>, piece: &[u8], out: &mut Vec<i32>) {
+    if piece.is_empty() {
+        return;
+    }
+    if let Some(&id) = encoder.get(piece) {
+        out.push(id as i32);
+        return;
+    }
+    if piece.len() == 1 {
+        if let Some(&id) = encoder.get(piece) {
+            out.push(id as i32);
+        }
+        return;
+    }
+
+    let mut parts: Vec<(usize, u32)> = Vec::with_capacity(piece.len() + 1);
+    for i in 0..piece.len() {
+        parts.push((i, u32::MAX));
+    }
+    parts.push((piece.len(), u32::MAX));
+
+    let get_rank = |parts: &[(usize, u32)], i: usize| -> u32 {
+        if i + 2 >= parts.len() {
+            return u32::MAX;
+        }
+        let span = &piece[parts[i].0..parts[i + 2].0];
+        encoder.get(span).copied().unwrap_or(u32::MAX)
+    };
+
+    for i in 0..parts.len().saturating_sub(2) {
+        parts[i].1 = get_rank(&parts, i);
+    }
+
+    loop {
+        let mut min_rank = u32::MAX;
+        let mut min_idx = 0;
+        for i in 0..parts.len().saturating_sub(2) {
+            if parts[i].1 < min_rank {
+                min_rank = parts[i].1;
+                min_idx = i;
+            }
+        }
+        if min_rank == u32::MAX {
+            break;
+        }
+        parts.remove(min_idx + 1);
+        parts[min_idx].1 = get_rank(&parts, min_idx);
+        if min_idx > 0 {
+            parts[min_idx - 1].1 = get_rank(&parts, min_idx - 1);
+        }
+    }
+
+    for i in 0..parts.len().saturating_sub(1) {
+        let span = &piece[parts[i].0..parts[i + 1].0];
+        if let Some(&id) = encoder.get(span) {
+            out.push(id as i32);
+        }
+    }
+}
+
+fn hf_bpe_piece_bytes(
+    ids: &HashMap<Vec<u8>, u32>,
+    merges: &HashMap<(Vec<u8>, Vec<u8>), u32>,
+    piece: &[u8],
+    out: &mut Vec<i32>,
+) {
+    if piece.is_empty() {
+        return;
+    }
+    if let Some(&id) = ids.get(piece) {
+        out.push(id as i32);
+        return;
+    }
+    let mut parts: Vec<Vec<u8>> = piece.iter().map(|&b| vec![b]).collect();
+    loop {
+        let best = parts
+            .windows(2)
+            .enumerate()
+            .filter_map(|(i, w)| merges.get(&(w[0].clone(), w[1].clone())).map(|&r| (r, i)))
+            .min();
+        let Some((_, i)) = best else { break };
+        let right = parts.remove(i + 1);
+        parts[i].extend(right);
+    }
+    for p in &parts {
+        if let Some(&id) = ids.get(p) {
+            out.push(id as i32);
+        }
+    }
+}
+
+fn hf_bpe_piece_chars(
+    ids: &HashMap<Vec<u8>, u32>,
+    merges: &HashMap<(Vec<u8>, Vec<u8>), u32>,
+    piece: &str,
+    out: &mut Vec<i32>,
+) {
+    if piece.is_empty() {
+        return;
+    }
+    let mut parts: Vec<Vec<u8>> = piece
+        .chars()
+        .map(|c| {
+            let mut b = [0u8; 4];
+            c.encode_utf8(&mut b).as_bytes().to_vec()
+        })
+        .collect();
+    loop {
+        let best = parts
+            .windows(2)
+            .enumerate()
+            .filter_map(|(i, w)| merges.get(&(w[0].clone(), w[1].clone())).map(|&r| (r, i)))
+            .min();
+        let Some((_, i)) = best else { break };
+        let right = parts.remove(i + 1);
+        parts[i].extend(right);
+    }
+    for p in &parts {
+        if let Some(&id) = ids.get(p) {
+            out.push(id as i32);
+        } else {
+            for &b in p {
+                if let Some(&id) = ids.get(&vec![b]) {
+                    out.push(id as i32);
+                }
+            }
+        }
     }
 }
 
@@ -299,14 +713,26 @@ fn extract_text_content(v: &serde_json::Value) -> String {
 }
 
 /// Render OpenAI messages + tools into Qwen3/Qwen4 ChatML format.
+#[allow(dead_code)]
 pub fn format_chat_prompt(
     messages: &[ChatMessage],
     tools: Option<&[serde_json::Value]>,
     enable_thinking: bool,
 ) -> String {
-    let mut out = String::new();
+    format_chat_prompt_for(
+        messages,
+        tools,
+        enable_thinking,
+        ChatFormat::ChatML,
+        true,
+        None,
+    )
+}
 
-    // Merge system message + tools declaration (Qwen ChatML convention).
+fn build_system_with_tools(
+    messages: &[ChatMessage],
+    tools: Option<&[serde_json::Value]>,
+) -> (String, usize) {
     let mut sys_text = String::new();
     let mut start_idx = 0;
     if let Some(first) = messages.first() {
@@ -315,7 +741,6 @@ pub fn format_chat_prompt(
             start_idx = 1;
         }
     }
-
     if let Some(tools) = tools {
         if !tools.is_empty() {
             if !sys_text.is_empty() {
@@ -331,74 +756,254 @@ pub fn format_chat_prompt(
             sys_text.push_str("</tools>\n\nFor each function call, return a json object with function name and arguments within <tool_call></tool_call> XML tags:\n<tool_call>\n{\"name\": <function-name>, \"arguments\": <args-json-object>}\n</tool_call>");
         }
     }
+    (sys_text, start_idx)
+}
 
-    if !sys_text.is_empty() {
-        out.push_str("<|im_start|>system\n");
-        out.push_str(&sys_text);
-        out.push_str("<|im_end|>\n");
+fn append_assistant_body(out: &mut String, m: &ChatMessage) {
+    let text = extract_text_content(&m.content);
+    if !text.is_empty() {
+        out.push_str(&text);
     }
+    if let Some(tcs) = &m.tool_calls {
+        for tc in tcs {
+            if !out.ends_with('\n') {
+                out.push('\n');
+            }
+            let args_val: serde_json::Value = serde_json::from_str(&tc.function.arguments)
+                .unwrap_or_else(|_| serde_json::Value::String(tc.function.arguments.clone()));
+            let obj = serde_json::json!({
+                "name": tc.function.name,
+                "arguments": args_val
+            });
+            out.push_str("<tool_call>\n");
+            out.push_str(&obj.to_string());
+            out.push_str("\n</tool_call>");
+        }
+    }
+}
 
-    let mut i = start_idx;
-    while i < messages.len() {
-        let m = &messages[i];
-        match m.role.as_str() {
-            "user" => {
-                out.push_str("<|im_start|>user\n");
-                out.push_str(&extract_text_content(&m.content));
+/// Render OpenAI messages + tools into the model's native chat template.
+pub fn format_chat_prompt_for(
+    messages: &[ChatMessage],
+    tools: Option<&[serde_json::Value]>,
+    enable_thinking: bool,
+    format: ChatFormat,
+    has_think_tokens: bool,
+    bos_token: Option<&str>,
+) -> String {
+    let (sys_text, start_idx) = build_system_with_tools(messages, tools);
+    let mut out = String::new();
+
+    match format {
+        ChatFormat::ChatML => {
+            if let Some(bos) = bos_token {
+                if bos == "<|startoftext|>" {
+                    out.push_str(bos);
+                }
+            }
+            if !sys_text.is_empty() {
+                out.push_str("<|im_start|>system\n");
+                out.push_str(&sys_text);
                 out.push_str("<|im_end|>\n");
             }
-            "assistant" => {
-                out.push_str("<|im_start|>assistant\n");
-                let text = extract_text_content(&m.content);
-                if !text.is_empty() {
-                    out.push_str(&text);
-                }
-                if let Some(tcs) = &m.tool_calls {
-                    for tc in tcs {
-                        if !out.ends_with('\n') {
-                            out.push('\n');
+            let mut i = start_idx;
+            while i < messages.len() {
+                let m = &messages[i];
+                match m.role.as_str() {
+                    "user" => {
+                        out.push_str("<|im_start|>user\n");
+                        out.push_str(&extract_text_content(&m.content));
+                        out.push_str("<|im_end|>\n");
+                    }
+                    "assistant" => {
+                        out.push_str("<|im_start|>assistant\n");
+                        append_assistant_body(&mut out, m);
+                        out.push_str("<|im_end|>\n");
+                    }
+                    "tool" => {
+                        out.push_str("<|im_start|>user");
+                        while i < messages.len() && messages[i].role == "tool" {
+                            out.push_str("\n<tool_response>\n");
+                            out.push_str(&extract_text_content(&messages[i].content));
+                            out.push_str("\n</tool_response>");
+                            i += 1;
                         }
-                        let args_val: serde_json::Value = serde_json::from_str(&tc.function.arguments)
-                            .unwrap_or_else(|_| serde_json::Value::String(tc.function.arguments.clone()));
-                        let obj = serde_json::json!({
-                            "name": tc.function.name,
-                            "arguments": args_val
-                        });
-                        out.push_str("<tool_call>\n");
-                        out.push_str(&obj.to_string());
-                        out.push_str("\n</tool_call>");
+                        out.push_str("<|im_end|>\n");
+                        continue;
+                    }
+                    other => {
+                        out.push_str("<|im_start|>");
+                        out.push_str(other);
+                        out.push('\n');
+                        out.push_str(&extract_text_content(&m.content));
+                        out.push_str("<|im_end|>\n");
                     }
                 }
-                out.push_str("<|im_end|>\n");
+                i += 1;
             }
-            "tool" => {
-                // Group consecutive tool responses into one user turn as Qwen expects.
-                out.push_str("<|im_start|>user");
-                while i < messages.len() && messages[i].role == "tool" {
-                    out.push_str("\n<tool_response>\n");
-                    out.push_str(&extract_text_content(&messages[i].content));
-                    out.push_str("\n</tool_response>");
-                    i += 1;
+            out.push_str("<|im_start|>assistant\n");
+            if has_think_tokens {
+                if !enable_thinking {
+                    out.push_str("<think>\n\n</think>\n\n");
+                } else {
+                    out.push_str("<think>\n");
                 }
-                out.push_str("<|im_end|>\n");
-                continue;
-            }
-            other => {
-                out.push_str("<|im_start|>");
-                out.push_str(other);
-                out.push('\n');
-                out.push_str(&extract_text_content(&m.content));
-                out.push_str("<|im_end|>\n");
             }
         }
-        i += 1;
-    }
-
-    out.push_str("<|im_start|>assistant\n");
-    if !enable_thinking {
-        out.push_str("<think>\n\n</think>\n\n");
-    } else {
-        out.push_str("<think>\n");
+        ChatFormat::Llama3 => {
+            out.push_str(bos_token.unwrap_or("<|begin_of_text|>"));
+            if !sys_text.is_empty() {
+                out.push_str("<|start_header_id|>system<|end_header_id|>\n\n");
+                out.push_str(&sys_text);
+                out.push_str("<|eot_id|>");
+            }
+            let mut i = start_idx;
+            while i < messages.len() {
+                let m = &messages[i];
+                match m.role.as_str() {
+                    "assistant" => {
+                        out.push_str("<|start_header_id|>assistant<|end_header_id|>\n\n");
+                        append_assistant_body(&mut out, m);
+                        out.push_str("<|eot_id|>");
+                    }
+                    "tool" => {
+                        out.push_str("<|start_header_id|>user<|end_header_id|>\n\n");
+                        while i < messages.len() && messages[i].role == "tool" {
+                            out.push_str("<tool_response>\n");
+                            out.push_str(&extract_text_content(&messages[i].content));
+                            out.push_str("\n</tool_response>\n");
+                            i += 1;
+                        }
+                        out.push_str("<|eot_id|>");
+                        continue;
+                    }
+                    other => {
+                        out.push_str("<|start_header_id|>");
+                        out.push_str(other);
+                        out.push_str("<|end_header_id|>\n\n");
+                        out.push_str(&extract_text_content(&m.content));
+                        out.push_str("<|eot_id|>");
+                    }
+                }
+                i += 1;
+            }
+            out.push_str("<|start_header_id|>assistant<|end_header_id|>\n\n");
+        }
+        ChatFormat::Gemma => {
+            if let Some(bos) = bos_token {
+                out.push_str(bos);
+            }
+            let mut pending_sys = if sys_text.is_empty() { None } else { Some(sys_text) };
+            let mut i = start_idx;
+            while i < messages.len() {
+                let m = &messages[i];
+                match m.role.as_str() {
+                    "assistant" => {
+                        out.push_str("<start_of_turn>model\n");
+                        append_assistant_body(&mut out, m);
+                        out.push_str("<end_of_turn>\n");
+                    }
+                    "tool" => {
+                        out.push_str("<start_of_turn>user\n");
+                        while i < messages.len() && messages[i].role == "tool" {
+                            out.push_str("<tool_response>\n");
+                            out.push_str(&extract_text_content(&messages[i].content));
+                            out.push_str("\n</tool_response>\n");
+                            i += 1;
+                        }
+                        out.push_str("<end_of_turn>\n");
+                        continue;
+                    }
+                    _ => {
+                        out.push_str("<start_of_turn>user\n");
+                        if let Some(s) = pending_sys.take() {
+                            out.push_str(&s);
+                            out.push_str("\n\n");
+                        }
+                        out.push_str(&extract_text_content(&m.content));
+                        out.push_str("<end_of_turn>\n");
+                    }
+                }
+                i += 1;
+            }
+            if let Some(s) = pending_sys.take() {
+                out.push_str("<start_of_turn>user\n");
+                out.push_str(&s);
+                out.push_str("<end_of_turn>\n");
+            }
+            out.push_str("<start_of_turn>model\n");
+        }
+        ChatFormat::Phi3 => {
+            if !sys_text.is_empty() {
+                out.push_str("<|system|>\n");
+                out.push_str(&sys_text);
+                out.push_str("<|end|>\n");
+            }
+            let mut i = start_idx;
+            while i < messages.len() {
+                let m = &messages[i];
+                match m.role.as_str() {
+                    "assistant" => {
+                        out.push_str("<|assistant|>\n");
+                        append_assistant_body(&mut out, m);
+                        out.push_str("<|end|>\n");
+                    }
+                    "tool" => {
+                        out.push_str("<|user|>\n");
+                        while i < messages.len() && messages[i].role == "tool" {
+                            out.push_str("<tool_response>\n");
+                            out.push_str(&extract_text_content(&messages[i].content));
+                            out.push_str("\n</tool_response>\n");
+                            i += 1;
+                        }
+                        out.push_str("<|end|>\n");
+                        continue;
+                    }
+                    _ => {
+                        out.push_str("<|user|>\n");
+                        out.push_str(&extract_text_content(&m.content));
+                        out.push_str("<|end|>\n");
+                    }
+                }
+                i += 1;
+            }
+            out.push_str("<|assistant|>\n");
+        }
+        ChatFormat::Mistral => {
+            out.push_str(bos_token.unwrap_or("<s>"));
+            let mut pending_sys = if sys_text.is_empty() { None } else { Some(sys_text) };
+            let mut i = start_idx;
+            while i < messages.len() {
+                let m = &messages[i];
+                match m.role.as_str() {
+                    "assistant" => {
+                        append_assistant_body(&mut out, m);
+                        out.push_str("</s>");
+                    }
+                    "tool" => {
+                        out.push_str("[INST] ");
+                        while i < messages.len() && messages[i].role == "tool" {
+                            out.push_str("<tool_response>\n");
+                            out.push_str(&extract_text_content(&messages[i].content));
+                            out.push_str("\n</tool_response>\n");
+                            i += 1;
+                        }
+                        out.push_str(" [/INST]");
+                        continue;
+                    }
+                    _ => {
+                        out.push_str("[INST] ");
+                        if let Some(s) = pending_sys.take() {
+                            out.push_str(&s);
+                            out.push_str("\n\n");
+                        }
+                        out.push_str(&extract_text_content(&m.content));
+                        out.push_str(" [/INST]");
+                    }
+                }
+                i += 1;
+            }
+        }
     }
     out
 }
