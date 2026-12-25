@@ -8,7 +8,9 @@ use crate::memory::{
 };
 use crate::mlx::{self, Array};
 use crate::qwen4::Qwen4Model;
-use crate::tokenizer::{format_chat_prompt, parse_tool_calls, ChatMessage, Tokenizer, ToolCallMsg};
+use crate::tokenizer::{
+    format_chat_prompt, parse_tool_calls_with_schema, ChatMessage, Tokenizer, ToolCallMsg,
+};
 
 use axum::extract::State;
 use axum::http::{header, HeaderValue, StatusCode};
@@ -145,6 +147,10 @@ impl ToolCallStreamFilter {
         let emit = self.pending[..emit_len].to_string();
         self.pending.drain(..emit_len);
         Some(emit)
+    }
+
+    pub(crate) fn was_suppressed(&self) -> bool {
+        self.suppressed
     }
 
     pub(crate) fn finish(&mut self) -> Option<String> {
@@ -342,6 +348,20 @@ fn sample_token(logits_1d: &Array, temperature: f32, top_p: f32) -> i32 {
     if temperature <= 1e-4 {
         return logits_1d.argmax(-1).item_i32();
     }
+    let vocab = logits_1d.dim(0);
+    // Select top-K candidates on GPU via `argpartition` so we transfer ~512 bytes
+    // instead of the full ~1 MB vocabulary logits tensor on every sampled token.
+    let k = 128i32.min(vocab);
+    if vocab > k {
+        let neg = logits_1d.neg();
+        let top_idx = neg.argpartition(k - 1, 0).slice(&[0], &[k]);
+        let top_vals = logits_1d.take(&top_idx, 0);
+        Array::eval_many(&[&top_idx, &top_vals]);
+        let idxs = top_idx.to_vec_i32();
+        let vals = top_vals.to_vec_f32();
+        let local = sample_from_logits_slice(&vals, temperature, top_p, next_rand_unit_f32()) as usize;
+        return idxs.get(local).copied().unwrap_or(0);
+    }
     let vals = logits_1d.to_vec_f32();
     sample_from_logits_slice(&vals, temperature, top_p, next_rand_unit_f32())
 }
@@ -405,7 +425,7 @@ pub async fn run_server(cfg: EngineConfig) -> Result<(), Box<dyn std::error::Err
         if job_rx.is_empty() {
             if let Some(m) = model.as_mut() {
                 let mut warmup_cache = m.make_cache();
-                if let Ok(logits) = m.forward(&[0], &mut warmup_cache, true) {
+                if let Ok(Some(logits)) = m.forward(&[0], &mut warmup_cache, true) {
                     warmup_cache.eval_all();
                     logits.eval();
                 }
@@ -696,7 +716,7 @@ fn handle_job(
     // If an SSD lookup restored the exact system prefix after a restart, promote it
     // back into RAM so subsequent new sessions hit RAM directly.
     if let Some(fb) = first_im_end {
-        if cached_len == fb && !prefix_cache.has_system_prefix() {
+        if cached_len == fb && !prefix_cache.has_system_prefix(&prompt_tokens[..fb]) {
             prefix_cache.insert_system_prefix(cache.clone());
         }
     }
@@ -777,9 +797,8 @@ fn handle_job(
             };
             processed += chunk.len();
             cache.eval_all();
-            if compute_logits {
-                logits.eval();
-                last_logits = Some(logits);
+            if let Some(l) = logits {
+                last_logits = Some(l);
             }
             // Periodically release transient Metal buffers during long prefills so
             // gpu_cache_bytes does not bloat and trigger unnecessary Soft pressure.
@@ -853,6 +872,7 @@ fn handle_job(
     };
 
     let decode_start = Instant::now();
+    let mut last_pressure_check = decode_start;
     let mut completion_tokens = 0usize;
     let mut in_think = enable_thinking;
     let mut think_tokens = 0usize;
@@ -870,6 +890,8 @@ fn handle_job(
             break;
         }
 
+        // Single fused GPU evaluation: `logits` is still lazy from the previous
+        // `model.forward()`, so `argmax` / top-K executes in the same eval roundtrip.
         let logits_1d = logits.reshape(&[model.config.vocab_size as i32]);
         let mut next_id = sample_token(&logits_1d, temperature, top_p);
         if next_id < 0 || tokenizer.is_eos(next_id as u32) {
@@ -946,41 +968,51 @@ fn handle_job(
             }
         }
 
-        // Throttled in-generation relief check.
-        let s = MemorySample::sample_macos();
-        let lvl = monitor.evaluate(s, Instant::now());
-        if apply_relief(
-            &mut ladder,
-            lvl,
-            model,
-            prefix_cache,
-            cfg.pinned_expert_slots.is_some(),
-            expert_slots_atomic,
-        ) {
-            drop(cache);
-            mlx::clear_cache();
-            release_heap_memory();
-            let _ = job.tx.blocking_send(StreamItem::Overloaded(
-                "Memory pressure remained critical during generation.".into(),
-            ));
-            flush_telemetry(
-                telemetry_path,
-                &TelemetryRecord {
-                    recomputed_tokens,
-                    prefill_ms,
-                    decode_tok_s: 0.0,
-                    completion_tokens,
-                    cancelled: true,
-                },
-            );
-            return;
+        // Throttled in-generation relief check (every 16 tokens or >= 250ms so Mach/sysctl
+        // calls never sit on every single token's hot path while pressure response stays sub-second).
+        if completion_tokens % 16 == 0 || last_pressure_check.elapsed() >= Duration::from_millis(250)
+        {
+            last_pressure_check = Instant::now();
+            let s = MemorySample::sample_macos();
+            let lvl = monitor.evaluate(s, last_pressure_check);
+            if apply_relief(
+                &mut ladder,
+                lvl,
+                model,
+                prefix_cache,
+                cfg.pinned_expert_slots.is_some(),
+                expert_slots_atomic,
+            ) {
+                drop(cache);
+                mlx::clear_cache();
+                release_heap_memory();
+                let _ = job.tx.blocking_send(StreamItem::Overloaded(
+                    "Memory pressure remained critical during generation.".into(),
+                ));
+                flush_telemetry(
+                    telemetry_path,
+                    &TelemetryRecord {
+                        recomputed_tokens,
+                        prefill_ms,
+                        decode_tok_s: 0.0,
+                        completion_tokens,
+                        cancelled: true,
+                    },
+                );
+                return;
+            }
         }
 
-        // Next decode step.
+        // Next decode step (kept lazy so `sample_token` fuses argmax/top-K into one eval).
         match model.forward(&[next_id], &mut cache, true) {
-            Ok(l) => {
-                l.eval();
+            Ok(Some(l)) => {
                 logits = l;
+            }
+            Ok(None) => {
+                let _ = job
+                    .tx
+                    .blocking_send(StreamItem::Error("decode produced no logits".into()));
+                return;
             }
             Err(e) => {
                 let _ = job
@@ -1020,9 +1052,22 @@ fn handle_job(
         });
     }
 
-    let (clean_content, tool_calls) = parse_tool_calls(&full_content);
+    let (clean_content, tool_calls) =
+        parse_tool_calls_with_schema(&full_content, job.req.tools.as_deref());
     if !tool_calls.is_empty() {
         finish_reason = "tool_calls".to_string();
+    } else if tool_filter.was_suppressed() {
+        // Streaming held back `<tool_call>...`, but parsing found no valid tool call:
+        // flush the raw suppressed tail so the client receives it instead of an empty reply.
+        if let Some(pos) = full_content.find(TOOL_CALL_OPEN_TAG) {
+            let suppressed_tail = full_content[pos..].to_string();
+            if !suppressed_tail.is_empty() {
+                let _ = job.tx.blocking_send(StreamItem::Delta {
+                    content: Some(suppressed_tail),
+                    reasoning: None,
+                });
+            }
+        }
     }
 
     let _ = job.tx.blocking_send(StreamItem::Done {

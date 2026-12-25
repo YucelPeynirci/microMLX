@@ -543,8 +543,10 @@ impl PleLayer {
         let n = self.ngram_size;
         let eos = self.eos_token_id;
 
-        // Recover previous n-1 tokens from cache (or fill with EOS).
-        let mut prev: Vec<i64> = if let Some(ref p) = cache.ple_ngram_prev {
+        // Recover previous n-1 tokens from CPU shadow cache (zero GPU-CPU sync).
+        let mut prev: Vec<i64> = if let Some(ref p) = cache.ple_ngram_prev_cpu {
+            p.iter().map(|&v| v as i64).collect()
+        } else if let Some(ref p) = cache.ple_ngram_prev {
             p.to_vec_i32().into_iter().map(|v| v as i64).collect()
         } else {
             vec![eos; n - 1]
@@ -554,10 +556,11 @@ impl PleLayer {
         for &id in ids {
             history.push(id as i64);
         }
-        // Save last n-1 tokens into cache.
+        // Save last n-1 tokens into both CPU shadow cache and MLX array (for SSD persistence).
         prev = history[history.len() - (n - 1)..].to_vec();
         let prev_i32: Vec<i32> = prev.iter().map(|&v| v as i32).collect();
         cache.ple_ngram_prev = Some(Array::from_i32_slice(&prev_i32, &[1, (n - 1) as i32]));
+        cache.ple_ngram_prev_cpu = Some(prev_i32);
 
         // Read all (s * ngram_heads) rows via `pread`.
         let total_rows = s * self.ngram_heads;
@@ -1348,14 +1351,15 @@ impl Qwen4Model {
         Ok(())
     }
 
-    /// Forward pass for `ids: &[i32]` (batch size 1), returning logits `[1, S, vocab_size]`
-    /// (or `[1, 1, vocab_size]` when `last_only` is true).
+    /// Forward pass for `ids: &[i32]` (batch size 1). When `compute_logits` is true,
+    /// returns the last-token logits `[1, 1, vocab_size]`; when false (intermediate
+    /// prefill chunks), skips `final_mixer` and `lm_head` completely and returns `None`.
     pub fn forward(
         &mut self,
         ids: &[i32],
         cache: &mut ModelCache,
-        last_only: bool,
-    ) -> io::Result<Array> {
+        compute_logits: bool,
+    ) -> io::Result<Option<Array>> {
         let s = ids.len() as i32;
         let ids_arr = Array::from_i32_slice(ids, &[1, s]);
         let h0 = self.embed_tokens.forward(&ids_arr);
@@ -1380,16 +1384,20 @@ impl Qwen4Model {
             h = inject_residual(&h, &mlp_out, inject_mlp.as_ref().unwrap());
         }
 
+        cache.tokens.extend_from_slice(ids);
+        if !compute_logits {
+            return Ok(None);
+        }
+
         let (mut out, _) = self.final_mixer.forward(&h);
-        if last_only && s > 1 {
+        if s > 1 {
             out = out.slice(&[0, s - 1, 0], &[1, s, self.config.hidden_size as i32]);
         }
         let logits = match &self.lm_head {
             Some(head) => head.forward(&out),
             None => self.embed_tokens.as_linear(&out),
         };
-        cache.tokens.extend_from_slice(ids);
-        Ok(logits)
+        Ok(Some(logits))
     }
 }
 

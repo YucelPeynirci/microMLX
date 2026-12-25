@@ -406,7 +406,18 @@ pub fn format_chat_prompt(
 /// Parse `<tool_call>...</tool_call>` blocks from completed assistant text.
 /// Supports both JSON (`{"name": ..., "arguments": ...}`) and Qwen3.5/Qwen4 XML
 /// (`<function=name><parameter=key>val</parameter></function>`) formats.
+#[allow(dead_code)]
 pub fn parse_tool_calls(text: &str) -> (String, Vec<ToolCallMsg>) {
+    parse_tool_calls_with_schema(text, None)
+}
+
+/// Schema-aware variant of `parse_tool_calls`: preserves string-typed XML parameters
+/// verbatim (preventing `"123"`, `"true"`, or `"[1,2]"` from being coerced into non-string
+/// JSON values) and recovers XML tool calls even when `</tool_call>` is omitted at EOS.
+pub fn parse_tool_calls_with_schema(
+    text: &str,
+    tools: Option<&[serde_json::Value]>,
+) -> (String, Vec<ToolCallMsg>) {
     let mut calls = Vec::new();
     let mut clean = String::new();
     let mut rest = text;
@@ -417,7 +428,9 @@ pub fn parse_tool_calls(text: &str) -> (String, Vec<ToolCallMsg>) {
         let after = &rest[start + "<tool_call>".len()..];
         if let Some(end) = after.find("</tool_call>") {
             let body = after[..end].trim();
-            if let Some((name, args)) = parse_json_tool_call(body).or_else(|| parse_xml_tool_call(body)) {
+            if let Some((name, args)) =
+                parse_json_tool_call(body).or_else(|| parse_xml_tool_call(body, tools))
+            {
                 idx += 1;
                 calls.push(ToolCallMsg {
                     id: format!("call_mmlx_{idx}"),
@@ -429,6 +442,25 @@ pub fn parse_tool_calls(text: &str) -> (String, Vec<ToolCallMsg>) {
                 });
             }
             rest = &after[end + "</tool_call>".len()..];
+        } else if let Some(fn_end) = after.find("</function>") {
+            // Model omitted closing `</tool_call>` at EOS after a complete `</function>`.
+            let body = after[..fn_end + "</function>".len()].trim();
+            if let Some((name, args)) = parse_xml_tool_call(body, tools) {
+                idx += 1;
+                calls.push(ToolCallMsg {
+                    id: format!("call_mmlx_{idx}"),
+                    r#type: "function".to_string(),
+                    function: ToolCallFn {
+                        name,
+                        arguments: args,
+                    },
+                });
+                rest = &after[fn_end + "</function>".len()..];
+            } else {
+                clean.push_str(&rest[start..]);
+                rest = "";
+                break;
+            }
         } else {
             clean.push_str(&rest[start..]);
             rest = "";
@@ -457,7 +489,46 @@ fn parse_json_tool_call(body: &str) -> Option<(String, String)> {
     Some((name, args))
 }
 
-fn parse_xml_tool_call(body: &str) -> Option<(String, String)> {
+fn schema_param_is_string(
+    tools: Option<&[serde_json::Value]>,
+    fn_name: &str,
+    param_key: &str,
+) -> bool {
+    let Some(tools) = tools else {
+        return false;
+    };
+    for t in tools {
+        let f = t.get("function").unwrap_or(t);
+        if f.get("name").and_then(|v| v.as_str()) != Some(fn_name) {
+            continue;
+        }
+        let Some(prop) = f
+            .get("parameters")
+            .and_then(|p| p.get("properties"))
+            .and_then(|p| p.get(param_key))
+        else {
+            return false;
+        };
+        if let Some(ty) = prop.get("type").and_then(|v| v.as_str()) {
+            return ty == "string";
+        }
+        if let Some(arr) = prop.get("type").and_then(|v| v.as_array()) {
+            return arr.iter().any(|v| v.as_str() == Some("string"))
+                && !arr.iter().any(|v| {
+                    matches!(
+                        v.as_str(),
+                        Some("integer") | Some("number") | Some("boolean") | Some("object") | Some("array")
+                    )
+                });
+        }
+    }
+    false
+}
+
+fn parse_xml_tool_call(
+    body: &str,
+    tools: Option<&[serde_json::Value]>,
+) -> Option<(String, String)> {
     let fn_start = body.find("<function=")?;
     let after_tag = &body[fn_start + "<function=".len()..];
     let gt = after_tag.find('>')?;
@@ -481,8 +552,12 @@ fn parse_xml_tool_call(body: &str) -> Option<(String, String)> {
         let raw_val = &val_start[..p_end];
         let val_str = raw_val.strip_prefix('\n').unwrap_or(raw_val);
         let val_str = val_str.strip_suffix('\n').unwrap_or(val_str);
-        let parsed = serde_json::from_str::<serde_json::Value>(val_str)
-            .unwrap_or_else(|_| serde_json::Value::String(val_str.to_string()));
+        let parsed = if schema_param_is_string(tools, &name, &key) {
+            serde_json::Value::String(val_str.to_string())
+        } else {
+            serde_json::from_str::<serde_json::Value>(val_str)
+                .unwrap_or_else(|_| serde_json::Value::String(val_str.to_string()))
+        };
         if !key.is_empty() {
             args.insert(key, parsed);
         }
@@ -550,6 +625,32 @@ mod tests {
         let parsed: serde_json::Value = serde_json::from_str(&calls[0].function.arguments).unwrap();
         assert_eq!(parsed["path"], "secret.txt");
         assert_eq!(parsed["limit"], 20);
+    }
+
+    #[test]
+    fn xml_tool_call_respects_string_schema_and_recovers_unclosed_tag() {
+        let tools = vec![serde_json::json!({
+            "type": "function",
+            "function": {
+                "name": "edit",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "old_string": { "type": "string" },
+                        "new_string": { "type": "string" },
+                        "count": { "type": "integer" }
+                    }
+                }
+            }
+        })];
+        let raw = "<tool_call>\n<function=edit>\n<parameter=old_string>123</parameter>\n<parameter=new_string>true</parameter>\n<parameter=count>2</parameter>\n</function>";
+        let (text, calls) = parse_tool_calls_with_schema(raw, Some(&tools));
+        assert!(text.is_empty());
+        assert_eq!(calls.len(), 1);
+        let parsed: serde_json::Value = serde_json::from_str(&calls[0].function.arguments).unwrap();
+        assert_eq!(parsed["old_string"], serde_json::json!("123"));
+        assert_eq!(parsed["new_string"], serde_json::json!("true"));
+        assert_eq!(parsed["count"], serde_json::json!(2));
     }
 
     #[test]

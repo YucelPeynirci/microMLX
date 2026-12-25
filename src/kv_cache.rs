@@ -203,6 +203,7 @@ pub struct LinearCache {
     pub ssm_state: Option<Array>,
     pub ple_conv_state: Option<Array>,
     pub ple_ngram_prev: Option<Array>,
+    pub ple_ngram_prev_cpu: Option<Vec<i32>>,
 }
 
 impl LinearCache {
@@ -212,6 +213,7 @@ impl LinearCache {
             ssm_state: None,
             ple_conv_state: None,
             ple_ngram_prev: None,
+            ple_ngram_prev_cpu: None,
         }
     }
 }
@@ -294,10 +296,11 @@ impl ModelCache {
 /// RAM + bounded SSD prefix cache (stores reusable prompt-prefix snapshots under `chunks/`).
 pub struct PrefixCache {
     ram: VecDeque<ModelCache>,
-    /// Shared system-prompt + tools prefix reused across new sessions (never evicted by
+    /// Shared system-prompt + tools prefixes reused across tabs/sessions (never evicted by
     /// conversation-level prefix deduplication).
-    system_prefix: Option<ModelCache>,
+    system_prefixes: VecDeque<ModelCache>,
     max_ram_entries: usize,
+    max_system_entries: usize,
     ssd_dir: Option<PathBuf>,
     ssd_max_bytes: u64,
 }
@@ -310,8 +313,9 @@ impl PrefixCache {
         }
         Self {
             ram: VecDeque::new(),
-            system_prefix: None,
+            system_prefixes: VecDeque::new(),
             max_ram_entries: 4,
+            max_system_entries: 4,
             ssd_dir,
             ssd_max_bytes: ssd_max_gb.saturating_mul(1024 * 1024 * 1024),
         }
@@ -320,7 +324,7 @@ impl PrefixCache {
     /// Clear all in-memory prefix snapshots (called under Hard memory pressure or idle unload).
     pub fn evict_ram(&mut self) {
         self.ram.clear();
-        self.system_prefix = None;
+        self.system_prefixes.clear();
     }
 
     /// Evict older/secondary RAM prefix snapshots while keeping the single most recent
@@ -330,24 +334,31 @@ impl PrefixCache {
         while self.ram.len() > 1 {
             self.ram.pop_back();
         }
+        while self.system_prefixes.len() > 1 {
+            self.system_prefixes.pop_back();
+        }
     }
 
-    /// Store the shared system-prompt + tools prefix in RAM so every new session skips
-    /// re-prefilling it.
+    /// Store a shared system-prompt + tools prefix in RAM so new sessions and concurrent
+    /// folder tabs skip re-prefilling it.
     pub fn insert_system_prefix(&mut self, cache: ModelCache) {
         if cache.tokens.is_empty() {
             return;
         }
-        self.system_prefix = Some(cache);
+        self.system_prefixes.retain(|e| e.tokens != cache.tokens);
+        self.system_prefixes.push_front(cache);
+        while self.system_prefixes.len() > self.max_system_entries {
+            self.system_prefixes.pop_back();
+        }
     }
 
-    pub fn has_system_prefix(&self) -> bool {
-        self.system_prefix.is_some()
+    pub fn has_system_prefix(&self, tokens: &[i32]) -> bool {
+        self.system_prefixes.iter().any(|e| e.tokens == tokens)
     }
 
-    /// Persist the shared system prefix to SSD so new sessions stay fast across restarts.
+    /// Persist the most recently inserted shared system prefix to SSD so new sessions stay fast across restarts.
     pub fn persist_system_prefix_to_ssd(&self) {
-        if let Some(ref sys) = self.system_prefix {
+        if let Some(sys) = self.system_prefixes.front() {
             self.persist_to_ssd(sys);
         }
     }
@@ -358,10 +369,10 @@ impl PrefixCache {
         if prompt_tokens.len() < 2 {
             return None;
         }
-        // Check RAM first (longest matching prefix across conversation entries and system prefix).
+        // Check RAM first (longest matching prefix across conversation entries and system prefixes).
         let mut best: Option<&ModelCache> = None;
         let mut best_len = 0usize;
-        if let Some(ref sys) = self.system_prefix {
+        for sys in &self.system_prefixes {
             let n = sys.tokens.len();
             if n > best_len && n < prompt_tokens.len() && prompt_tokens[..n] == sys.tokens[..] {
                 best_len = n;
@@ -607,11 +618,13 @@ fn read_ssd_file(path: &Path, prompt_tokens: &[i32]) -> io::Result<ModelCache> {
             let ssm_state = read_opt_arr(&mut f)?;
             let ple_conv_state = read_opt_arr(&mut f)?;
             let ple_ngram_prev = read_opt_arr(&mut f)?;
+            let ple_ngram_prev_cpu = ple_ngram_prev.as_ref().map(|a| a.to_vec_i32());
             layers.push(LayerCache::Linear(LinearCache {
                 conv_state,
                 ssm_state,
                 ple_conv_state,
                 ple_ngram_prev,
+                ple_ngram_prev_cpu,
             }));
         }
     }
