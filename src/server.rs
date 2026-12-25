@@ -28,6 +28,7 @@ use tokio::sync::{mpsc, oneshot};
 use tokio_stream::wrappers::ReceiverStream;
 
 const PREFILL_CHUNK_SIZE: usize = 512;
+const DEFAULT_MAX_NEW_TOKENS: usize = 32_768;
 const METAL_CACHE_LIMIT_BYTES: usize = 1024 * 1024 * 1024;
 /// Persist prefix snapshots to SSD only after substantial new prefill work in a
 /// multi-turn conversation, avoiding multi-hundred-MB disk writes on one-shot
@@ -265,23 +266,6 @@ pub(crate) fn detect_repetition_loop(
         }
     }
     false
-}
-
-/// Bound thinking tokens by `reasoning_effort` and `max_new` so runaway `<think>`
-/// loops cannot exhaust the output budget and return an empty `finish_reason=length`.
-pub(crate) fn thinking_token_budget(req: &ChatCompletionRequest, max_new: usize) -> Option<usize> {
-    if !should_enable_thinking(req) {
-        return Some(0);
-    }
-    if max_new <= 64 {
-        return Some(max_new / 2);
-    }
-    let cap = match req.reasoning_effort.as_deref() {
-        Some("low") => 1024usize.min(max_new / 2),
-        Some("medium") => 3072usize.min((max_new * 2) / 3),
-        _ => 6144usize.min((max_new * 3) / 4),
-    };
-    Some(cap.max(64).min(max_new.saturating_sub(32)))
 }
 
 fn next_rand_unit_f32() -> f32 {
@@ -635,7 +619,8 @@ fn handle_job(
         .req
         .max_completion_tokens
         .or(job.req.max_tokens)
-        .unwrap_or(4096);
+        .unwrap_or(DEFAULT_MAX_NEW_TOKENS)
+        .min(model.config.max_position_embeddings.saturating_sub(prompt_len).max(1));
     let temperature = job.req.temperature.unwrap_or(0.0);
     let top_p = job.req.top_p.unwrap_or(1.0);
 
@@ -655,22 +640,44 @@ fn handle_job(
         .map(|idx| idx + 1)
         .filter(|&b| b > cached_len && b < prompt_len);
 
+    // Also snapshot the shared system-prompt + tools prefix (first `<|im_end|>`)
+    // when not yet cached so every new session skips re-prefilling it.
+    let system_boundary = if job
+        .req
+        .messages
+        .first()
+        .is_some_and(|m| m.role == "system")
+    {
+        prompt_tokens
+            .iter()
+            .position(|&t| t as u32 == tokenizer.im_end_id)
+            .map(|idx| idx + 1)
+            .filter(|&b| b > cached_len && b < stable_boundary.unwrap_or(prompt_len))
+    } else {
+        None
+    };
+
     let mut ladder = ReliefLadder::new();
     let prefill_start = Instant::now();
     let mut last_logits: Option<Array> = None;
 
-    let prefill_segments: Vec<(&[i32], bool, bool)> = if let Some(b) = stable_boundary {
-        vec![
-            (&prompt_tokens[cached_len..b], false, true),
-            (&prompt_tokens[b..], true, false),
-        ]
-    } else {
-        vec![(&prompt_tokens[cached_len..], true, false)]
-    };
+    // (segment, wants_logits, snapshot_system, snapshot_chat)
+    let mut prefill_segments: Vec<(&[i32], bool, bool, bool)> = Vec::with_capacity(3);
+    let mut cursor = cached_len;
+    if let Some(sb) = system_boundary {
+        prefill_segments.push((&prompt_tokens[cursor..sb], false, true, false));
+        cursor = sb;
+    }
+    if let Some(b) = stable_boundary {
+        prefill_segments.push((&prompt_tokens[cursor..b], false, false, true));
+        cursor = b;
+    }
+    prefill_segments.push((&prompt_tokens[cursor..], true, false, false));
 
     let multi_turn_chat = job.req.messages.len() >= 3;
     let mut processed = 0usize;
     let mut should_persist_ssd = false;
+    let mut should_persist_system_ssd = false;
     // Larger prefill chunks amortize expert reloads when running below full residency
     // (each chunk loads each needed expert at most once per layer, so 2048-4096 cuts
     // low-memory expert I/O and GPU-sync stalls by 2-4x with minimal activation RAM).
@@ -687,7 +694,7 @@ fn handle_job(
     } else {
         PREFILL_CHUNK_SIZE
     };
-    for (segment, wants_logits, snapshot_after) in prefill_segments {
+    for (segment, wants_logits, snapshot_system, snapshot_chat) in prefill_segments {
         for (chunk_idx, chunk) in segment.chunks(prefill_chunk).enumerate() {
             if job.cancelled.load(Ordering::Relaxed) || job.tx.is_closed() {
                 // Preserve completed prefill progress in RAM (skipping synchronous SSD writes
@@ -756,7 +763,13 @@ fn handle_job(
                 return;
             }
         }
-        if snapshot_after {
+        if snapshot_system {
+            prefix_cache.insert_system_prefix(cache.clone());
+            if cache.tokens.len() >= 256 {
+                should_persist_system_ssd = true;
+            }
+        }
+        if snapshot_chat {
             let snap = cache.clone();
             if multi_turn_chat
                 && (recomputed_tokens >= SSD_PERSIST_MIN_NEW_TOKENS
@@ -798,9 +811,8 @@ fn handle_job(
     let decode_start = Instant::now();
     let mut completion_tokens = 0usize;
     let mut in_think = enable_thinking;
-    let think_budget = thinking_token_budget(&job.req, max_new);
     let mut think_tokens = 0usize;
-    let mut think_closed_by_budget = false;
+    let mut think_closed_by_loop = false;
     let mut recent_tokens: Vec<i32> = Vec::with_capacity(512);
     let mut utf8_buf: Vec<u8> = Vec::new();
     let mut full_content = String::new();
@@ -820,19 +832,15 @@ fn handle_job(
             finish_reason = "stop".to_string();
             break;
         }
-        // Gracefully close `<think>` once the reasoning budget is reached or if
-        // the model enters a degenerate repetition loop inside `<think>`, so it
-        // always has remaining output tokens to emit its answer or tool call.
+        // Only break genuinely degenerate repetition loops inside `<think>` (no
+        // artificial token budget), so deep analysis can think as long as needed.
         let think_looping = in_think
             && think_tokens >= 64
             && (detect_repetition_loop(&recent_tokens, 1, 4, 8)
                 || detect_repetition_loop(&recent_tokens, 5, 64, 4));
-        if in_think
-            && next_id as u32 != tokenizer.think_end_id
-            && (think_looping || think_budget.is_some_and(|cap| think_tokens >= cap))
-        {
+        if in_think && next_id as u32 != tokenizer.think_end_id && think_looping {
             next_id = tokenizer.think_end_id as i32;
-            think_closed_by_budget = true;
+            think_closed_by_loop = true;
         }
         completion_tokens += 1;
 
@@ -842,7 +850,7 @@ fn handle_job(
             recent_tokens.clear();
             utf8_buf.clear();
         } else if next_u32 == tokenizer.think_start_id {
-            if !think_closed_by_budget {
+            if !think_closed_by_loop {
                 in_think = true;
                 recent_tokens.clear();
                 utf8_buf.clear();
@@ -981,12 +989,17 @@ fn handle_job(
         tool_calls,
     });
 
-    // Persist large prefix snapshots to SSD after the client already received `[DONE]`
+    // Persist reusable prefix snapshots to SSD after the client already received `[DONE]`
     // and only under Normal memory pressure, so disk writes never delay responses or worsen pressure.
-    if should_persist_ssd
+    if (should_persist_ssd || should_persist_system_ssd)
         && monitor.evaluate(MemorySample::sample_macos(), Instant::now()) == PressureLevel::Normal
     {
-        prefix_cache.persist_latest_to_ssd();
+        if should_persist_system_ssd {
+            prefix_cache.persist_system_prefix_to_ssd();
+        }
+        if should_persist_ssd {
+            prefix_cache.persist_latest_to_ssd();
+        }
     }
 }
 
@@ -1368,17 +1381,13 @@ mod tests {
             enable_thinking: None,
         };
         assert!(!should_enable_thinking(&base));
-        assert_eq!(thinking_token_budget(&base, 4096), Some(0));
         let mut low = base;
         low.reasoning_effort = Some("low".into());
-        assert_eq!(thinking_token_budget(&low, 16384), Some(1024));
-        low.reasoning_effort = Some("medium".into());
-        assert_eq!(thinking_token_budget(&low, 16384), Some(3072));
+        assert!(should_enable_thinking(&low));
         let mut forced = low;
         forced.enable_thinking = Some(true);
-        forced.reasoning_effort = Some("high".into());
+        forced.reasoning_effort = Some("off".into());
         assert!(should_enable_thinking(&forced));
-        assert_eq!(thinking_token_budget(&forced, 16384), Some(6144));
     }
 
     #[test]

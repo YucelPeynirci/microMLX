@@ -126,6 +126,9 @@ impl ModelCache {
 /// RAM + bounded SSD prefix cache (stores reusable prompt-prefix snapshots under `chunks/`).
 pub struct PrefixCache {
     ram: VecDeque<ModelCache>,
+    /// Shared system-prompt + tools prefix reused across new sessions (never evicted by
+    /// conversation-level prefix deduplication).
+    system_prefix: Option<ModelCache>,
     max_ram_entries: usize,
     ssd_dir: Option<PathBuf>,
     ssd_max_bytes: u64,
@@ -139,6 +142,7 @@ impl PrefixCache {
         }
         Self {
             ram: VecDeque::new(),
+            system_prefix: None,
             max_ram_entries: 4,
             ssd_dir,
             ssd_max_bytes: ssd_max_gb.saturating_mul(1024 * 1024 * 1024),
@@ -148,6 +152,7 @@ impl PrefixCache {
     /// Clear all in-memory prefix snapshots (called under Hard memory pressure or idle unload).
     pub fn evict_ram(&mut self) {
         self.ram.clear();
+        self.system_prefix = None;
     }
 
     /// Evict older/secondary RAM prefix snapshots while keeping the single most recent
@@ -159,25 +164,47 @@ impl PrefixCache {
         }
     }
 
+    /// Store the shared system-prompt + tools prefix in RAM so every new session skips
+    /// re-prefilling it.
+    pub fn insert_system_prefix(&mut self, cache: ModelCache) {
+        if cache.tokens.is_empty() {
+            return;
+        }
+        self.system_prefix = Some(cache);
+    }
+
+    /// Persist the shared system prefix to SSD so new sessions stay fast across restarts.
+    pub fn persist_system_prefix_to_ssd(&self) {
+        if let Some(ref sys) = self.system_prefix {
+            self.persist_to_ssd(sys);
+        }
+    }
+
     /// Find an exact prefix match in RAM (or on SSD) where `cached.tokens` is a strict prefix
     /// of `prompt_tokens` (leaving at least 1 token to process for logits).
     pub fn lookup(&mut self, prompt_tokens: &[i32]) -> Option<ModelCache> {
         if prompt_tokens.len() < 2 {
             return None;
         }
-        // Check RAM first (longest matching prefix).
-        let mut best_idx: Option<usize> = None;
+        // Check RAM first (longest matching prefix across conversation entries and system prefix).
+        let mut best: Option<&ModelCache> = None;
         let mut best_len = 0usize;
-        for (i, entry) in self.ram.iter().enumerate() {
+        if let Some(ref sys) = self.system_prefix {
+            let n = sys.tokens.len();
+            if n > best_len && n < prompt_tokens.len() && prompt_tokens[..n] == sys.tokens[..] {
+                best_len = n;
+                best = Some(sys);
+            }
+        }
+        for entry in &self.ram {
             let n = entry.tokens.len();
             if n > best_len && n < prompt_tokens.len() && prompt_tokens[..n] == entry.tokens[..] {
                 best_len = n;
-                best_idx = Some(i);
+                best = Some(entry);
             }
         }
-        if let Some(i) = best_idx {
-            let hit = self.ram[i].clone();
-            return Some(hit);
+        if let Some(hit) = best {
+            return Some(hit.clone());
         }
 
         // Check SSD cache for exact prefix boundary hashes.
@@ -572,5 +599,31 @@ mod tests {
         assert_eq!(pc.ram.len(), 1);
         assert_eq!(pc.lookup(&q1).unwrap().seq_len(), 80);
         assert!(pc.lookup(&q2).is_none());
+    }
+
+    #[test]
+    fn system_prefix_survives_chat_dedup_and_accelerates_new_sessions() {
+        let mut pc = PrefixCache::new(None, 0);
+        let sys: Vec<i32> = (1..=30).collect();
+        let mut session1 = sys.clone();
+        session1.extend_from_slice(&[100, 101, 102, 103]);
+
+        pc.insert_system_prefix(make_dummy_cache(sys.clone()));
+        pc.insert_with_policy(make_dummy_cache(session1.clone()), false);
+        pc.trim_ram_to_latest();
+
+        // Continuing session 1 hits the longer conversation prefix.
+        let mut q1 = session1.clone();
+        q1.push(104);
+        assert_eq!(pc.lookup(&q1).unwrap().seq_len(), 34);
+
+        // Starting a brand-new session with a different user message hits the shared system prefix.
+        let mut session2 = sys.clone();
+        session2.extend_from_slice(&[200, 201, 202]);
+        assert_eq!(pc.lookup(&session2).unwrap().seq_len(), 30);
+
+        // Hard pressure / idle unload clears both.
+        pc.evict_ram();
+        assert!(pc.lookup(&session2).is_none());
     }
 }
