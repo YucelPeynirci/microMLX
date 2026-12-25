@@ -53,6 +53,27 @@ impl MappedShard {
     fn as_slice(&self) -> &[u8] {
         unsafe { std::slice::from_raw_parts(self.ptr, self.len) }
     }
+
+    fn advise_range(&self, offset: usize, len: usize, advice: libc::c_int) {
+        let page = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
+        if page <= 0 {
+            return;
+        }
+        let page = page as usize;
+        let aligned_start = offset & !(page - 1);
+        let end = offset.saturating_add(len).min(self.len);
+        let aligned_len = end.saturating_sub(aligned_start);
+        if aligned_len == 0 {
+            return;
+        }
+        unsafe {
+            libc::madvise(
+                self.ptr.add(aligned_start) as *mut libc::c_void,
+                aligned_len,
+                advice,
+            );
+        }
+    }
 }
 
 impl Drop for MappedShard {
@@ -198,7 +219,21 @@ impl SafetensorsStore {
             let end = start + meta.nbytes;
             let slice = m.as_slice();
             if end <= slice.len() {
-                return Ok(Array::from_bytes(&slice[start..end], &meta.shape, meta.dtype));
+                // Temporarily enable sequential read-ahead for large full-tensor loads
+                // (avoids synchronous per-page faults under MADV_RANDOM), then restore
+                // MADV_RANDOM + MADV_DONTNEED so copied weights do not double-bloat the
+                // OS file page cache alongside MLX unified memory.
+                let large = meta.nbytes >= 256 * 1024;
+                if large {
+                    m.advise_range(start, meta.nbytes, libc::MADV_SEQUENTIAL);
+                    m.advise_range(start, meta.nbytes, libc::MADV_WILLNEED);
+                }
+                let arr = Array::from_bytes(&slice[start..end], &meta.shape, meta.dtype);
+                if large {
+                    m.advise_range(start, meta.nbytes, libc::MADV_RANDOM);
+                    m.advise_range(start, meta.nbytes, libc::MADV_DONTNEED);
+                }
+                return Ok(arr);
             }
         }
         let mut buf = vec![0u8; meta.nbytes];

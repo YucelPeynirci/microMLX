@@ -398,6 +398,21 @@ pub async fn run_server(cfg: EngineConfig) -> Result<(), Box<dyn std::error::Err
         expert_slots_worker.store(model.as_ref().unwrap().current_expert_slots(), Ordering::Relaxed);
         let _ = ready_tx.send(Ok((max_ctx, model.as_ref().unwrap().current_expert_slots())));
 
+        // Warm up MLX Metal shaders with a single dummy token while idle right after
+        // reporting `/health` ready so the user's first prompt does not pay one-time
+        // shader compilation latency.
+        if job_rx.is_empty() {
+            if let Some(m) = model.as_mut() {
+                let mut warmup_cache = m.make_cache();
+                if let Ok(logits) = m.forward(&[0], &mut warmup_cache, true) {
+                    warmup_cache.eval_all();
+                    logits.eval();
+                }
+                drop(warmup_cache);
+                mlx::clear_cache();
+            }
+        }
+
         let mut prefix_cache = PrefixCache::new(worker_cfg.ssd_cache_dir.clone(), worker_cfg.ssd_max_gb);
         let telemetry_path = worker_cfg
             .ssd_cache_dir
@@ -428,10 +443,29 @@ pub async fn run_server(cfg: EngineConfig) -> Result<(), Box<dyn std::error::Err
                         last_idle_check = Instant::now();
                     } else if last_idle_check.elapsed() >= Duration::from_secs(2) {
                         last_idle_check = Instant::now();
+                        let now = Instant::now();
                         let sample = MemorySample::sample_macos();
-                        let level = monitor.evaluate(sample, Instant::now());
+                        let level = monitor.evaluate(sample, now);
                         if level == PressureLevel::Normal {
                             idle_ladder.reset();
+                            if let Some(m) = model.as_mut() {
+                                if monitor.growth_allowed(now) {
+                                    let target = target_expert_slots(
+                                        sample,
+                                        m.current_expert_slots(),
+                                        m.bytes_per_slot_all_layers(),
+                                        m.config.num_experts,
+                                        true,
+                                        worker_cfg.pinned_expert_slots,
+                                    );
+                                    if target > m.current_expert_slots()
+                                        && m.resize_experts(target).is_ok()
+                                    {
+                                        expert_slots_worker
+                                            .store(m.current_expert_slots(), Ordering::Relaxed);
+                                    }
+                                }
+                            }
                         } else if let Some(m) = model.as_mut() {
                             if apply_relief(
                                 &mut idle_ladder,
@@ -642,7 +676,7 @@ fn handle_job(
 
     // Also snapshot the shared system-prompt + tools prefix (first `<|im_end|>`)
     // when not yet cached so every new session skips re-prefilling it.
-    let system_boundary = if job
+    let first_im_end = if job
         .req
         .messages
         .first()
@@ -652,10 +686,18 @@ fn handle_job(
             .iter()
             .position(|&t| t as u32 == tokenizer.im_end_id)
             .map(|idx| idx + 1)
-            .filter(|&b| b > cached_len && b < stable_boundary.unwrap_or(prompt_len))
     } else {
         None
     };
+    // If an SSD lookup restored the exact system prefix after a restart, promote it
+    // back into RAM so subsequent new sessions hit RAM directly.
+    if let Some(fb) = first_im_end {
+        if cached_len == fb && !prefix_cache.has_system_prefix() {
+            prefix_cache.insert_system_prefix(cache.clone());
+        }
+    }
+    let system_boundary =
+        first_im_end.filter(|&b| b > cached_len && b < stable_boundary.unwrap_or(prompt_len));
 
     let mut ladder = ReliefLadder::new();
     let prefill_start = Instant::now();

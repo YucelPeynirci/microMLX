@@ -281,9 +281,10 @@ impl MemoryMonitor {
     }
 }
 
-/// Pick a fast zero-init initial slot count at startup from live headroom.
-/// Stays below `num_experts` (unless pinned) so startup never blocks reading all
-/// routed experts from disk; Turn 1 can still promote to full residency on demand.
+/// Pick the initial routed-expert slot count at startup from live headroom.
+/// Loads full residency directly when ample headroom is available so Turn 1 never
+/// stalls on a redundant `resize_experts(128 -> 256)` after discarding zero-filled
+/// slots; under tighter headroom, starts with a smaller zero-init pool.
 pub fn initial_expert_slots(
     sample: MemorySample,
     num_experts: usize,
@@ -296,14 +297,16 @@ pub fn initial_expert_slots(
         return MIN_EXPERT_SLOTS;
     }
     // Account for ~4.5 GiB base non-expert weights plus GROW_RESERVE_BYTES.
-    let target = if sample.available_bytes >= 14 * GIB {
+    let target = if sample.available_bytes >= 18 * GIB {
+        num_experts
+    } else if sample.available_bytes >= 14 * GIB {
         128
     } else if sample.available_bytes >= 9 * GIB {
         64
     } else {
         MIN_EXPERT_SLOTS
     };
-    target.clamp(MIN_EXPERT_SLOTS, num_experts.saturating_sub(1).max(MIN_EXPERT_SLOTS))
+    target.clamp(MIN_EXPERT_SLOTS, num_experts)
 }
 
 /// Compute target per-layer expert slots from live headroom.
@@ -552,5 +555,15 @@ mod tests {
         assert!(grown > 190 && grown <= 256, "expected higher RAM usage under low pressure, got {grown}");
         // Does not grow when available headroom is at or below GROW_RESERVE_BYTES (4 GiB)
         assert_eq!(target_expert_slots(sample(4, 1, 0, 32), 32, bytes_per_slot, 256, true, None), 32);
+    }
+
+    #[test]
+    fn initial_expert_slots_uses_full_residency_when_headroom_is_ample() {
+        assert_eq!(initial_expert_slots(sample(20, 1, 0, 32), 256, None), 256);
+        assert_eq!(initial_expert_slots(sample(15, 1, 0, 32), 256, None), 128);
+        assert_eq!(initial_expert_slots(sample(10, 1, 0, 16), 256, None), 64);
+        assert_eq!(initial_expert_slots(sample(6, 1, 0, 16), 256, None), MIN_EXPERT_SLOTS);
+        assert_eq!(initial_expert_slots(sample(24, 2, 0, 32), 256, None), MIN_EXPERT_SLOTS);
+        assert_eq!(initial_expert_slots(sample(6, 1, 0, 16), 256, Some(96)), 96);
     }
 }

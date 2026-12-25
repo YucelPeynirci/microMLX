@@ -173,6 +173,10 @@ impl PrefixCache {
         self.system_prefix = Some(cache);
     }
 
+    pub fn has_system_prefix(&self) -> bool {
+        self.system_prefix.is_some()
+    }
+
     /// Persist the shared system prefix to SSD so new sessions stay fast across restarts.
     pub fn persist_system_prefix_to_ssd(&self) {
         if let Some(ref sys) = self.system_prefix {
