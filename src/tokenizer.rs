@@ -56,6 +56,7 @@ pub struct Tokenizer {
     pub think_start_id: u32,
     pub think_end_id: u32,
     pub has_think_tokens: bool,
+    pub prompt_uses_think: bool,
     pub bos_token: Option<String>,
 }
 
@@ -237,6 +238,7 @@ impl Tokenizer {
             think_start_id,
             think_end_id,
             has_think_tokens: true,
+            prompt_uses_think: true,
             bos_token: None,
         })
     }
@@ -252,12 +254,12 @@ impl Tokenizer {
         let decoder_str = v["decoder"].to_string();
         let pre_str = v["pre_tokenizer"].to_string();
         let has_byte_level =
-            decoder_str.contains("ByteLevel") || pre_str.contains("ByteLevel") || vocab_obj.contains_key("Ġ");
+            decoder_str.contains("ByteLevel") || pre_str.contains("ByteLevel");
         let metaspace = !has_byte_level
             && (decoder_str.contains("Metaspace")
                 || decoder_str.contains("Replace")
                 || pre_str.contains("Metaspace")
-                || vocab_obj.keys().any(|k| k.starts_with('▁')));
+                || vocab_obj.contains_key("▁"));
 
         let byte_table = gpt2_char_to_byte();
         let mut ids = HashMap::with_capacity(vocab_obj.len());
@@ -312,18 +314,26 @@ impl Tokenizer {
         for t in v["added_tokens"].as_array().into_iter().flatten() {
             if let (Some(s), Some(id)) = (t["content"].as_str(), t["id"].as_u64()) {
                 let id = id as u32;
-                special_tokens.insert(s.to_string(), id);
-                special_by_id.insert(id, s.to_string());
-                bytes.insert(id, s.as_bytes().to_vec());
+                let is_special = t["special"].as_bool().unwrap_or(false)
+                    || (s.starts_with('<') && s.ends_with('>'));
+                if is_special {
+                    special_tokens.insert(s.to_string(), id);
+                    special_by_id.insert(id, s.to_string());
+                    bytes.insert(id, s.as_bytes().to_vec());
+                } else {
+                    let decoded = decode_hf_token(s, metaspace, &byte_table);
+                    bytes.insert(id, decoded);
+                }
             }
         }
         if let Ok(cfg_text) = std::fs::read_to_string(model_dir.join("tokenizer_config.json")) {
             if let Ok(cfg) = serde_json::from_str::<TokenizerConfig>(&cfg_text) {
                 for (id_s, tok) in cfg.added_tokens_decoder {
                     if let Ok(id) = id_s.parse::<u32>() {
-                        special_tokens.entry(tok.content.clone()).or_insert(id);
-                        special_by_id.entry(id).or_insert(tok.content);
-                        let _ = tok.special;
+                        if tok.special || (tok.content.starts_with('<') && tok.content.ends_with('>')) {
+                            special_tokens.entry(tok.content.clone()).or_insert(id);
+                            special_by_id.entry(id).or_insert(tok.content);
+                        }
                     }
                 }
             }
@@ -360,6 +370,16 @@ impl Tokenizer {
         let think_start = special_tokens.get("<think>").copied();
         let think_end = special_tokens.get("</think>").copied();
         let has_think_tokens = think_start.is_some() && think_end.is_some();
+        let template_text = std::fs::read_to_string(model_dir.join("chat_template.jinja"))
+            .ok()
+            .or_else(|| {
+                std::fs::read_to_string(model_dir.join("tokenizer_config.json"))
+                    .ok()
+                    .and_then(|s| serde_json::from_str::<serde_json::Value>(&s).ok())
+                    .and_then(|v| v["chat_template"].as_str().map(str::to_string))
+            })
+            .unwrap_or_default();
+        let prompt_uses_think = has_think_tokens && template_text.contains("<think>");
 
         let bos_token = [
             "<|begin_of_text|>",
@@ -394,6 +414,7 @@ impl Tokenizer {
             think_start_id: think_start.unwrap_or(u32::MAX),
             think_end_id: think_end.unwrap_or(u32::MAX),
             has_think_tokens,
+            prompt_uses_think,
             bos_token,
         })
     }
@@ -494,8 +515,25 @@ impl Tokenizer {
                 ..
             } => {
                 if *metaspace {
+                    // Split into newline and `▁`-prefixed word chunks so BPE merges
+                    // match SentencePiece and stay fast on long prompts.
                     let replaced = text.replace(' ', "▁");
-                    hf_bpe_piece_chars(ids, merges, &replaced, out);
+                    let mut start = 0usize;
+                    for (idx, ch) in replaced.char_indices() {
+                        if ch == '\n' {
+                            if idx > start {
+                                hf_bpe_piece_chars(ids, merges, &replaced[start..idx], out);
+                            }
+                            hf_bpe_piece_chars(ids, merges, "\n", out);
+                            start = idx + 1;
+                        } else if ch == '▁' && idx > start {
+                            hf_bpe_piece_chars(ids, merges, &replaced[start..idx], out);
+                            start = idx;
+                        }
+                    }
+                    if start < replaced.len() {
+                        hf_bpe_piece_chars(ids, merges, &replaced[start..], out);
+                    }
                 } else if let Some(re) = split {
                     for m in re.find_iter(text).flatten() {
                         hf_bpe_piece_bytes(ids, merges, m.as_str().as_bytes(), out);

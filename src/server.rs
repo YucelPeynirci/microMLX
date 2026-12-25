@@ -196,6 +196,8 @@ pub struct ChatCompletionRequest {
     pub reasoning_effort: Option<String>,
     #[serde(default)]
     pub enable_thinking: Option<bool>,
+    #[serde(default)]
+    pub chat_template_kwargs: Option<serde_json::Value>,
 }
 
 #[derive(Serialize)]
@@ -241,6 +243,14 @@ struct SharedState {
 
 fn should_enable_thinking(req: &ChatCompletionRequest) -> bool {
     if let Some(b) = req.enable_thinking {
+        return b;
+    }
+    if let Some(b) = req
+        .chat_template_kwargs
+        .as_ref()
+        .and_then(|v| v.get("enable_thinking"))
+        .and_then(|v| v.as_bool())
+    {
         return b;
     }
     match req.reasoning_effort.as_deref() {
@@ -757,14 +767,14 @@ fn handle_job(
         return;
     }
 
-    let enable_thinking = tokenizer.has_think_tokens && should_enable_thinking(&job.req);
+    let enable_thinking = tokenizer.prompt_uses_think && should_enable_thinking(&job.req);
     let chat_format = tokenizer.chat_format(model.model_type());
     let prompt_str = format_chat_prompt_for(
         &job.req.messages,
         job.req.tools.as_deref(),
         enable_thinking,
         chat_format,
-        tokenizer.has_think_tokens,
+        tokenizer.prompt_uses_think,
         tokenizer.bos_token.as_deref(),
     );
     let prompt_tokens = tokenizer.encode(&prompt_str);
@@ -1587,11 +1597,14 @@ mod tests {
             tools: None,
             reasoning_effort: Some("off".into()),
             enable_thinking: None,
+            chat_template_kwargs: None,
         };
         assert!(!should_enable_thinking(&base));
         let mut low = base;
         low.reasoning_effort = Some("low".into());
         assert!(should_enable_thinking(&low));
+        low.chat_template_kwargs = Some(serde_json::json!({"enable_thinking": false}));
+        assert!(!should_enable_thinking(&low));
         let mut forced = low;
         forced.enable_thinking = Some(true);
         forced.reasoning_effort = Some("off".into());
