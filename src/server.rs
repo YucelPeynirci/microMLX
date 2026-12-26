@@ -5,8 +5,8 @@ use crate::generic::GenericModel;
 use crate::kv_cache::{ModelCache, PrefixCache};
 use crate::media;
 use crate::memory::{
-    initial_expert_slots, target_expert_slots, MemoryMonitor, MemorySample, PressureLevel,
-    ReliefAction, ReliefLadder, GIB, MIN_EXPERT_SLOTS,
+    initial_expert_slots, target_expert_slots_with_reserves, MemoryMonitor, MemorySample,
+    PressureLevel, ReliefAction, ReliefLadder, GIB, MIN_EXPERT_SLOTS,
 };
 use crate::mlx::{self, Array};
 use crate::qwen4::Qwen4Model;
@@ -271,6 +271,7 @@ struct SharedState {
     max_context_tokens: usize,
     mlx_version: String,
     expert_slots: Arc<AtomicUsize>,
+    learned_swap_onset: Arc<std::sync::atomic::AtomicU64>,
     job_tx: mpsc::Sender<WorkerJob>,
 }
 
@@ -578,6 +579,8 @@ pub async fn run_server(cfg: EngineConfig) -> Result<(), Box<dyn std::error::Err
     let (job_tx, mut job_rx) = mpsc::channel::<WorkerJob>(32);
     let expert_slots_atomic = Arc::new(AtomicUsize::new(MIN_EXPERT_SLOTS));
     let expert_slots_worker = Arc::clone(&expert_slots_atomic);
+    let learned_swap_onset_atomic = Arc::new(std::sync::atomic::AtomicU64::new(0));
+    let learned_swap_onset_worker = Arc::clone(&learned_swap_onset_atomic);
 
     let worker_cfg = cfg.clone();
     std::thread::spawn(move || {
@@ -659,26 +662,14 @@ pub async fn run_server(cfg: EngineConfig) -> Result<(), Box<dyn std::error::Err
                         let now = Instant::now();
                         let sample = MemorySample::sample_macos();
                         let level = monitor.evaluate(sample, now);
+                        learned_swap_onset_worker.store(
+                            monitor.learned_swap_onset_bytes().unwrap_or(0),
+                            Ordering::Relaxed,
+                        );
                         if level == PressureLevel::Normal {
                             idle_ladder.reset();
-                            if let Some(m) = model.as_mut() {
-                                if m.supports_expert_offload() && monitor.growth_allowed(now) {
-                                    let target = target_expert_slots(
-                                        sample,
-                                        m.current_expert_slots(),
-                                        m.bytes_per_slot_all_layers(),
-                                        m.num_experts(),
-                                        true,
-                                        worker_cfg.pinned_expert_slots,
-                                    );
-                                    if target > m.current_expert_slots()
-                                        && m.resize_experts(target).is_ok()
-                                    {
-                                        expert_slots_worker
-                                            .store(m.current_expert_slots(), Ordering::Relaxed);
-                                    }
-                                }
-                            }
+                            // Do not speculatively grow expert slots while idle;
+                            // slots scale up on demand when a request arrives.
                         } else if let Some(m) = model.as_mut() {
                             if apply_relief(
                                 &mut idle_ladder,
@@ -750,6 +741,10 @@ pub async fn run_server(cfg: EngineConfig) -> Result<(), Box<dyn std::error::Err
                     );
                 }
             }
+            learned_swap_onset_worker.store(
+                monitor.learned_swap_onset_bytes().unwrap_or(0),
+                Ordering::Relaxed,
+            );
             last_activity = Instant::now();
             last_idle_check = Instant::now();
         }
@@ -770,6 +765,7 @@ pub async fn run_server(cfg: EngineConfig) -> Result<(), Box<dyn std::error::Err
         max_context_tokens,
         mlx_version: mlx_ver,
         expert_slots: expert_slots_atomic,
+        learned_swap_onset: learned_swap_onset_atomic,
         job_tx,
     });
 
@@ -846,14 +842,16 @@ fn handle_job(
             return;
         }
     } else if model.supports_expert_offload() {
-        // Demand-driven expert slot sizing at request start (shrink immediately, grow after cooldown).
-        let target = target_expert_slots(
+        // Demand-driven expert slot sizing at request start using learned swap-onset reserves.
+        let target = target_expert_slots_with_reserves(
             sample,
             model.current_expert_slots(),
             model.bytes_per_slot_all_layers(),
             model.num_experts(),
             monitor.growth_allowed(now),
             cfg.pinned_expert_slots,
+            monitor.soft_headroom_bytes(),
+            monitor.grow_reserve_bytes(),
         );
         if target != model.current_expert_slots() {
             if model.resize_experts(target).is_ok() {
@@ -2050,6 +2048,7 @@ fn apply_relief(
 
 async fn health_handler(State(st): State<Arc<SharedState>>) -> Json<serde_json::Value> {
     let sample = MemorySample::sample_macos();
+    let learned_onset = st.learned_swap_onset.load(Ordering::Relaxed);
     Json(serde_json::json!({
         "status": "ok",
         "engine": "microMLX",
@@ -2063,6 +2062,8 @@ async fn health_handler(State(st): State<Arc<SharedState>>) -> Json<serde_json::
         "phys_footprint_bytes": sample.footprint_bytes,
         "available_bytes": sample.available_bytes,
         "kernel_pressure": sample.kernel_pressure,
+        "swapouts_bytes": sample.swapouts_bytes,
+        "learned_swap_onset_bytes": if learned_onset > 0 { serde_json::Value::from(learned_onset) } else { serde_json::Value::Null },
     }))
 }
 

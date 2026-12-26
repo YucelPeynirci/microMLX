@@ -8,15 +8,23 @@ use std::time::{Duration, Instant};
 pub const GIB: u64 = 1024 * 1024 * 1024;
 pub const MIB: u64 = 1024 * 1024;
 
-/// Uniform live-headroom thresholds (matching Mocal's resource policy).
+/// Uniform live-headroom floor thresholds (refined upward dynamically if macOS
+/// is observed swapping above `SOFT_HEADROOM_BYTES`).
 pub const SOFT_HEADROOM_BYTES: u64 = 3 * GIB;
 pub const HARD_HEADROOM_BYTES: u64 = 1536 * MIB;
-/// Leave 1 GiB of hysteresis above `SOFT_HEADROOM_BYTES` when growing expert slots
-/// so growth under Normal pressure never self-induces Soft pressure or oscillation.
-pub const GROW_RESERVE_BYTES: u64 = 4 * GIB;
-pub const SWAP_TRIGGER_BYTES: u64 = GIB;
-pub const SWAP_GROWTH_STEP_BYTES: u64 = 64 * MIB;
-pub const SWAP_LATCH_SECS: u64 = 2;
+/// Hysteresis above effective soft headroom when growing expert slots so growth
+/// under Normal pressure does not self-induce Soft pressure or oscillation.
+pub const GROW_HYSTERESIS_BYTES: u64 = GIB;
+pub const GROW_RESERVE_BYTES: u64 = SOFT_HEADROOM_BYTES + GROW_HYSTERESIS_BYTES;
+/// Minimum new kernel swapouts (`vm_statistics64.swapouts`) to treat as active
+/// swap onset regardless of total `swap_used_bytes`.
+pub const SWAPOUT_STEP_BYTES: u64 = 16 * MIB;
+pub const SWAP_LATCH_SECS: u64 = 3;
+/// Safety margin added above the learned swap-onset headroom.
+pub const LEARNED_SAFETY_MARGIN_BYTES: u64 = 512 * MIB;
+/// Gentle downward decay cadence when operating swap-free near the learned bound.
+pub const LEARN_DECAY_INTERVAL_SECS: u64 = 60;
+pub const LEARN_DECAY_STEP_BYTES: u64 = 256 * MIB;
 
 pub const MIN_EXPERT_SLOTS: usize = 32;
 pub const GROW_COOLDOWN_SECS: u64 = 30;
@@ -45,6 +53,8 @@ pub struct MemorySample {
     pub kernel_pressure: i32,
     /// System swap used (`vm.swapusage`).
     pub swap_used_bytes: u64,
+    /// Cumulative kernel swapouts in bytes (`vm_statistics64.swapouts * page_size`).
+    pub swapouts_bytes: u64,
     /// Process physical footprint (`task_vm_info.phys_footprint`).
     pub footprint_bytes: u64,
     /// Total physical RAM (`hw.memsize`).
@@ -107,13 +117,14 @@ impl MemorySample {
             );
         }
 
-        let available_bytes = sample_vm_available_bytes();
+        let (available_bytes, swapouts_bytes) = sample_vm_stats();
         let footprint_bytes = sample_phys_footprint_bytes();
 
         Self {
             available_bytes,
             kernel_pressure,
             swap_used_bytes: swap.xsu_used,
+            swapouts_bytes,
             footprint_bytes,
             total_ram_bytes: total_ram,
         }
@@ -121,7 +132,7 @@ impl MemorySample {
 }
 
 #[allow(deprecated)]
-fn sample_vm_available_bytes() -> u64 {
+fn sample_vm_stats() -> (u64, u64) {
     unsafe {
         let mut stats: libc::vm_statistics64_data_t = std::mem::zeroed();
         let mut count = (std::mem::size_of::<libc::vm_statistics64_data_t>()
@@ -133,11 +144,15 @@ fn sample_vm_available_bytes() -> u64 {
             &mut count,
         );
         if kr != libc::KERN_SUCCESS {
-            return 0;
+            return (0, 0);
         }
         let page = libc::vm_page_size as u64;
-        (stats.free_count as u64 + stats.inactive_count as u64 + stats.purgeable_count as u64)
-            .saturating_mul(page)
+        let avail = (stats.free_count as u64
+            + stats.inactive_count as u64
+            + stats.purgeable_count as u64)
+            .saturating_mul(page);
+        let swapouts = (stats.swapouts as u64).saturating_mul(page);
+        (avail, swapouts)
     }
 }
 
@@ -209,26 +224,74 @@ fn sample_phys_footprint_bytes() -> u64 {
     }
 }
 
-/// Evaluates live pressure with cumulative swap-growth latching.
+/// Evaluates live pressure and learns the headroom at which this Mac begins
+/// swapping out pages, adapting soft/growth reserves without hardcoded swap caps.
 pub struct MemoryMonitor {
-    swap_base_bytes: Option<u64>,
+    swapouts_base_bytes: Option<u64>,
+    learned_swap_onset_bytes: Option<u64>,
     swap_latch_until: Option<Instant>,
     last_pressure_at: Option<Instant>,
+    last_decay_at: Option<Instant>,
 }
 
 impl MemoryMonitor {
     pub fn new() -> Self {
         Self {
-            swap_base_bytes: None,
+            swapouts_base_bytes: None,
+            learned_swap_onset_bytes: None,
             swap_latch_until: None,
             last_pressure_at: None,
+            last_decay_at: None,
         }
     }
 
+    pub fn learned_swap_onset_bytes(&self) -> Option<u64> {
+        self.learned_swap_onset_bytes
+    }
+
+    /// Effective soft headroom threshold: static floor or learned swap-onset + safety margin.
+    pub fn soft_headroom_bytes(&self) -> u64 {
+        self.learned_swap_onset_bytes
+            .map(|h| h.saturating_add(LEARNED_SAFETY_MARGIN_BYTES))
+            .unwrap_or(SOFT_HEADROOM_BYTES)
+            .max(SOFT_HEADROOM_BYTES)
+    }
+
+    /// Effective growth reserve: soft headroom plus hysteresis so growth does not re-trigger swap.
+    pub fn grow_reserve_bytes(&self) -> u64 {
+        self.soft_headroom_bytes().saturating_add(GROW_HYSTERESIS_BYTES)
+    }
+
     pub fn evaluate(&mut self, sample: MemorySample, now: Instant) -> PressureLevel {
+        // Observe active kernel swapouts regardless of historical swap occupancy.
+        match self.swapouts_base_bytes {
+            None => self.swapouts_base_bytes = Some(sample.swapouts_bytes),
+            Some(base) if sample.swapouts_bytes < base => {
+                self.swapouts_base_bytes = Some(sample.swapouts_bytes);
+            }
+            Some(base) if sample.swapouts_bytes.saturating_sub(base) >= SWAPOUT_STEP_BYTES => {
+                self.swapouts_base_bytes = Some(sample.swapouts_bytes);
+                self.swap_latch_until = Some(now + Duration::from_secs(SWAP_LATCH_SECS));
+                self.last_decay_at = Some(now);
+                let max_cap = if sample.total_ram_bytes > 0 {
+                    (sample.total_ram_bytes / 2).max(SOFT_HEADROOM_BYTES)
+                } else {
+                    sample.available_bytes.max(SOFT_HEADROOM_BYTES)
+                };
+                let observed = sample.available_bytes.clamp(SOFT_HEADROOM_BYTES, max_cap);
+                self.learned_swap_onset_bytes = Some(match self.learned_swap_onset_bytes {
+                    None => observed,
+                    Some(prev) if observed > prev => prev + ((observed - prev) * 3) / 4,
+                    Some(prev) => (prev * 3 + observed) / 4,
+                });
+            }
+            Some(_) => {}
+        }
+
+        let soft_headroom = self.soft_headroom_bytes();
         let mut level = if sample.available_bytes < HARD_HEADROOM_BYTES {
             PressureLevel::Hard
-        } else if sample.available_bytes < SOFT_HEADROOM_BYTES {
+        } else if sample.available_bytes < soft_headroom {
             PressureLevel::Soft
         } else {
             PressureLevel::Normal
@@ -241,24 +304,6 @@ impl MemoryMonitor {
             level = PressureLevel::Soft;
         }
 
-        // Secondary swap-growth policy: > 1 GiB swap and >= 64 MiB cumulative growth
-        // latches Soft for 2 s (catching gradual multi-step swap creep while ignoring
-        // static historical swap that is not growing).
-        match self.swap_base_bytes {
-            None => self.swap_base_bytes = Some(sample.swap_used_bytes),
-            Some(base) if sample.swap_used_bytes < base => {
-                self.swap_base_bytes = Some(sample.swap_used_bytes);
-            }
-            Some(base) => {
-                if sample.swap_used_bytes > SWAP_TRIGGER_BYTES
-                    && sample.swap_used_bytes.saturating_sub(base) >= SWAP_GROWTH_STEP_BYTES
-                {
-                    self.swap_latch_until = Some(now + Duration::from_secs(SWAP_LATCH_SECS));
-                    self.swap_base_bytes = Some(sample.swap_used_bytes);
-                }
-            }
-        }
-
         if let Some(until) = self.swap_latch_until {
             if now < until && level < PressureLevel::Soft {
                 level = PressureLevel::Soft;
@@ -267,6 +312,24 @@ impl MemoryMonitor {
 
         if level > PressureLevel::Normal {
             self.last_pressure_at = Some(now);
+            self.last_decay_at = Some(now);
+        } else if let Some(onset) = self.learned_swap_onset_bytes {
+            // Gently relax the learned onset when running swap-free near the boundary
+            // so transient external spikes do not permanently under-utilize RAM.
+            if onset > SOFT_HEADROOM_BYTES
+                && sample.available_bytes <= self.grow_reserve_bytes().saturating_add(2 * GIB)
+            {
+                let ref_t = self.last_decay_at.or(self.last_pressure_at).unwrap_or(now);
+                if now.saturating_duration_since(ref_t)
+                    >= Duration::from_secs(LEARN_DECAY_INTERVAL_SECS)
+                {
+                    let next = onset
+                        .saturating_sub(LEARN_DECAY_STEP_BYTES)
+                        .max(SOFT_HEADROOM_BYTES);
+                    self.learned_swap_onset_bytes = Some(next);
+                    self.last_decay_at = Some(now);
+                }
+            }
         }
 
         level
@@ -324,6 +387,29 @@ pub fn target_expert_slots(
     growth_allowed: bool,
     pinned_slots: Option<usize>,
 ) -> usize {
+    target_expert_slots_with_reserves(
+        sample,
+        current_slots,
+        bytes_per_slot_all_layers,
+        num_experts,
+        growth_allowed,
+        pinned_slots,
+        SOFT_HEADROOM_BYTES,
+        GROW_RESERVE_BYTES,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn target_expert_slots_with_reserves(
+    sample: MemorySample,
+    current_slots: usize,
+    bytes_per_slot_all_layers: u64,
+    num_experts: usize,
+    growth_allowed: bool,
+    pinned_slots: Option<usize>,
+    soft_headroom_bytes: u64,
+    grow_reserve_bytes: u64,
+) -> usize {
     if let Some(pin) = pinned_slots {
         return pin.clamp(MIN_EXPERT_SLOTS, num_experts);
     }
@@ -332,7 +418,7 @@ pub fn target_expert_slots(
     }
 
     let held_expert_bytes = current_slots as u64 * bytes_per_slot_all_layers;
-    let raw_spare = sample.available_bytes.saturating_sub(GROW_RESERVE_BYTES);
+    let raw_spare = sample.available_bytes.saturating_sub(grow_reserve_bytes);
     // macOS `available_bytes` includes file-backed inactive pages (such as mmap'd
     // SafeTensors shards), so use 75% of spare headroom when sizing growth to avoid
     // self-inducing Soft pressure or swap spikes.
@@ -343,7 +429,7 @@ pub fn target_expert_slots(
 
     if desired < current_slots {
         // Shrink immediately only when headroom actually fell below Soft threshold.
-        if sample.available_bytes < SOFT_HEADROOM_BYTES || sample.kernel_pressure >= 2 {
+        if sample.available_bytes < soft_headroom_bytes || sample.kernel_pressure >= 2 {
             desired
         } else {
             current_slots
@@ -466,10 +552,21 @@ mod tests {
     use super::*;
 
     fn sample(avail_gib: u64, kp: i32, swap_mib: u64, total_gib: u64) -> MemorySample {
+        sample_with_swapouts(avail_gib, kp, swap_mib, 0, total_gib)
+    }
+
+    fn sample_with_swapouts(
+        avail_gib: u64,
+        kp: i32,
+        swap_mib: u64,
+        swapouts_mib: u64,
+        total_gib: u64,
+    ) -> MemorySample {
         MemorySample {
             available_bytes: avail_gib * GIB,
             kernel_pressure: kp,
             swap_used_bytes: swap_mib * MIB,
+            swapouts_bytes: swapouts_mib * MIB,
             footprint_bytes: 4 * GIB,
             total_ram_bytes: total_gib * GIB,
         }
@@ -489,29 +586,76 @@ mod tests {
     }
 
     #[test]
-    fn kernel_pressure_and_swap_growth_overrides() {
+    fn learns_swap_onset_without_hardcoded_swap_used_floor_and_relaxes_when_swap_free() {
         let t0 = Instant::now();
         let mut m = MemoryMonitor::new();
-        // Kernel Warn escalates ample headroom to Soft
+        // Kernel Warn / Critical still override
         assert_eq!(m.evaluate(sample(12, 2, 0, 32), t0), PressureLevel::Soft);
-        // Kernel Critical escalates to Hard
         assert_eq!(m.evaluate(sample(12, 4, 0, 32), t0), PressureLevel::Hard);
-        // Swap > 1 GiB + >= 64 MiB growth latches Soft for 2s
-        let mut m2 = MemoryMonitor::new();
-        assert_eq!(m2.evaluate(sample(12, 1, 1100, 32), t0), PressureLevel::Normal);
-        assert_eq!(m2.evaluate(sample(12, 1, 1170, 32), t0 + Duration::from_millis(500)), PressureLevel::Soft);
-        // Still latched 1s later even without new growth
-        assert_eq!(m2.evaluate(sample(12, 1, 1170, 32), t0 + Duration::from_millis(1500)), PressureLevel::Soft);
-        // Clears after 2s
-        assert_eq!(m2.evaluate(sample(12, 1, 1170, 32), t0 + Duration::from_secs(3)), PressureLevel::Normal);
 
-        // Gradual multi-step swap creep (e.g. +20 MiB x 4 = +80 MiB) must also trigger Soft.
+        // Even with swap_used = 200 MiB (< 1 GiB), active swapouts >= 16 MiB at 7 GiB
+        // headroom immediately latches Soft and learns ~7 GiB as swap onset.
+        let mut m2 = MemoryMonitor::new();
+        assert_eq!(
+            m2.evaluate(sample_with_swapouts(7, 1, 200, 100, 32), t0),
+            PressureLevel::Normal
+        );
+        assert_eq!(
+            m2.evaluate(
+                sample_with_swapouts(7, 1, 220, 120, 32),
+                t0 + Duration::from_millis(500)
+            ),
+            PressureLevel::Soft
+        );
+        assert_eq!(m2.learned_swap_onset_bytes(), Some(7 * GIB));
+        assert_eq!(m2.soft_headroom_bytes(), 7 * GIB + LEARNED_SAFETY_MARGIN_BYTES);
+        assert_eq!(
+            m2.grow_reserve_bytes(),
+            7 * GIB + LEARNED_SAFETY_MARGIN_BYTES + GROW_HYSTERESIS_BYTES
+        );
+        // After latch expires, headroom below learned soft threshold (7 GiB < 7.5 GiB) stays Soft.
+        assert_eq!(
+            m2.evaluate(
+                sample_with_swapouts(7, 1, 220, 120, 32),
+                t0 + Duration::from_secs(5)
+            ),
+            PressureLevel::Soft
+        );
+        // Above learned soft threshold (9 GiB) with no new swapouts -> Normal.
+        assert_eq!(
+            m2.evaluate(
+                sample_with_swapouts(9, 1, 220, 120, 32),
+                t0 + Duration::from_secs(6)
+            ),
+            PressureLevel::Normal
+        );
+        // Sustained swap-free operation near the boundary relaxes learned onset downward by 256 MiB.
+        assert_eq!(
+            m2.evaluate(
+                sample_with_swapouts(9, 1, 220, 120, 32),
+                t0 + Duration::from_secs(70)
+            ),
+            PressureLevel::Normal
+        );
+        assert_eq!(
+            m2.learned_swap_onset_bytes(),
+            Some(7 * GIB - LEARN_DECAY_STEP_BYTES)
+        );
+
+        // Static historical swap (high swap_used, zero new swapouts) never triggers Soft.
         let mut m3 = MemoryMonitor::new();
-        assert_eq!(m3.evaluate(sample(12, 1, 1100, 32), t0), PressureLevel::Normal);
-        assert_eq!(m3.evaluate(sample(12, 1, 1120, 32), t0 + Duration::from_millis(250)), PressureLevel::Normal);
-        assert_eq!(m3.evaluate(sample(12, 1, 1140, 32), t0 + Duration::from_millis(500)), PressureLevel::Normal);
-        assert_eq!(m3.evaluate(sample(12, 1, 1165, 32), t0 + Duration::from_millis(750)), PressureLevel::Soft);
-        assert!(!m3.growth_allowed(t0 + Duration::from_secs(5)));
+        assert_eq!(
+            m3.evaluate(sample_with_swapouts(12, 1, 2500, 500, 32), t0),
+            PressureLevel::Normal
+        );
+        assert_eq!(
+            m3.evaluate(
+                sample_with_swapouts(12, 1, 2500, 500, 32),
+                t0 + Duration::from_secs(2)
+            ),
+            PressureLevel::Normal
+        );
+        assert_eq!(m3.learned_swap_onset_bytes(), None);
     }
 
     #[test]
@@ -559,6 +703,25 @@ mod tests {
         assert!(grown >= 175 && grown <= 256, "expected higher RAM usage under low pressure, got {grown}");
         // Does not grow when available headroom is at or below GROW_RESERVE_BYTES (4 GiB)
         assert_eq!(target_expert_slots(sample(4, 1, 0, 32), 32, bytes_per_slot, 256, true, None), 32);
+        // Respects learned swap-onset reserves: if Mac learned swap onset at 7 GiB
+        // (soft=7.5 GiB, grow_reserve=8.5 GiB), 8 GiB available must NOT grow slots.
+        let mut mon = MemoryMonitor::new();
+        let t0 = Instant::now();
+        mon.evaluate(sample_with_swapouts(7, 1, 100, 50, 32), t0);
+        mon.evaluate(sample_with_swapouts(7, 1, 120, 70, 32), t0 + Duration::from_millis(500));
+        assert_eq!(
+            target_expert_slots_with_reserves(
+                sample(8, 1, 120, 32),
+                128,
+                bytes_per_slot,
+                256,
+                true,
+                None,
+                mon.soft_headroom_bytes(),
+                mon.grow_reserve_bytes(),
+            ),
+            128
+        );
     }
 
     #[test]
