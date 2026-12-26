@@ -220,6 +220,8 @@ pub struct ChatCompletionRequest {
     #[serde(default)]
     pub top_k: Option<usize>,
     #[serde(default)]
+    pub presence_penalty: Option<f32>,
+    #[serde(default)]
     pub stop: Option<StopSequences>,
     #[serde(default)]
     pub response_format: Option<serde_json::Value>,
@@ -320,6 +322,66 @@ pub(crate) fn detect_repetition_loop(
     false
 }
 
+/// Detect non-consecutive repetition loops (e.g. alternating paragraphs `A B A C A`)
+/// by counting non-overlapping occurrences of the trailing `ngram_len`-token phrase
+/// within the last `window` tokens.
+pub(crate) fn detect_ngram_repetition(
+    tokens: &[i32],
+    ngram_len: usize,
+    window: usize,
+    repeats: usize,
+) -> bool {
+    let n = tokens.len();
+    if ngram_len == 0 || repeats < 2 || n < ngram_len * repeats {
+        return false;
+    }
+    let start = n.saturating_sub(window);
+    let slice = &tokens[start..n];
+    let m = slice.len();
+    let needle = &slice[m - ngram_len..m];
+    let mut count = 1usize;
+    let mut i = m - ngram_len;
+    while i >= ngram_len {
+        if &slice[i - ngram_len..i] == needle {
+            count += 1;
+            if count >= repeats {
+                return true;
+            }
+            i -= ngram_len;
+        } else {
+            i -= 1;
+        }
+    }
+    false
+}
+
+fn is_think_looping(tokens: &[i32], think_tokens: usize) -> bool {
+    think_tokens >= 64
+        && (detect_repetition_loop(tokens, 1, 4, 8)
+            || detect_repetition_loop(tokens, 5, 64, 4)
+            || detect_ngram_repetition(tokens, 12, 512, 4))
+}
+
+fn is_output_looping(tokens: &[i32]) -> bool {
+    detect_repetition_loop(tokens, 1, 3, 24)
+        || detect_repetition_loop(tokens, 4, 64, 6)
+        || detect_ngram_repetition(tokens, 16, 512, 5)
+}
+
+pub(crate) fn apply_presence_penalty(vals: &mut [f32], seen_tokens: &[i32], penalty: f32) {
+    if penalty <= 0.0 || seen_tokens.is_empty() {
+        return;
+    }
+    let mut seen = std::collections::HashSet::with_capacity(seen_tokens.len().min(512));
+    for &tok in seen_tokens {
+        if tok >= 0 && seen.insert(tok) {
+            if let Some(slot) = vals.get_mut(tok as usize) {
+                *slot -= penalty;
+            }
+        }
+    }
+}
+
 fn next_rand_unit_f32() -> f32 {
     let nanos = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -389,7 +451,33 @@ pub(crate) fn sample_from_logits_slice(vals: &[f32], temperature: f32, top_p: f3
     probs[0].0 as i32
 }
 
-fn sample_token(logits_1d: &Array, temperature: f32, top_p: f32, top_k: Option<usize>) -> i32 {
+fn sample_token(
+    logits_1d: &Array,
+    temperature: f32,
+    top_p: f32,
+    top_k: Option<usize>,
+    presence_penalty: f32,
+    seen_tokens: &[i32],
+) -> i32 {
+    if presence_penalty > 0.0 && !seen_tokens.is_empty() {
+        let mut vals = logits_1d.to_vec_f32();
+        apply_presence_penalty(&mut vals, seen_tokens, presence_penalty);
+        if temperature > 1e-4 {
+            if let Some(tk) = top_k.filter(|&tk| tk > 0 && tk < vals.len()) {
+                let mut idx_vals: Vec<(usize, f32)> = vals.iter().copied().enumerate().collect();
+                idx_vals.select_nth_unstable_by(tk - 1, |a, b| {
+                    b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal)
+                });
+                idx_vals.truncate(tk);
+                let top_vals: Vec<f32> = idx_vals.iter().map(|&(_, v)| v).collect();
+                let local =
+                    sample_from_logits_slice(&top_vals, temperature, top_p, next_rand_unit_f32())
+                        as usize;
+                return idx_vals.get(local).map(|&(i, _)| i as i32).unwrap_or(0);
+            }
+        }
+        return sample_from_logits_slice(&vals, temperature, top_p, next_rand_unit_f32());
+    }
     if temperature <= 1e-4 {
         return logits_1d.argmax(-1).item_i32();
     }
@@ -1199,6 +1287,7 @@ fn handle_job(
     let temperature = job.req.temperature.unwrap_or(0.0);
     let top_p = job.req.top_p.unwrap_or(1.0);
     let top_k = job.req.top_k;
+    let presence_penalty = job.req.presence_penalty.unwrap_or(0.0).clamp(0.0, 2.0);
     let stop_seqs: Vec<String> = job
         .req
         .stop
@@ -1219,6 +1308,7 @@ fn handle_job(
     };
 
     let use_mtp = temperature <= 1e-4
+        && presence_penalty <= 1e-4
         && max_new >= 4
         && matches!(model, EngineModel::Qwen4(q) if q.has_mtp());
     let mut mtp_cache = crate::kv_cache::AttentionCache::new();
@@ -1256,7 +1346,14 @@ fn handle_job(
             tok
         } else {
             let logits_1d = logits.reshape(&[model.vocab_size() as i32]);
-            sample_token(&logits_1d, temperature, top_p, top_k)
+            sample_token(
+                &logits_1d,
+                temperature,
+                top_p,
+                top_k,
+                presence_penalty,
+                &recent_tokens,
+            )
         };
         if next_id < 0 || tokenizer.is_eos(next_id as u32) {
             finish_reason = "stop".to_string();
@@ -1264,11 +1361,8 @@ fn handle_job(
         }
         // Only break genuinely degenerate repetition loops inside `<think>` (no
         // artificial token budget), so deep analysis can think as long as needed.
-        let think_looping = in_think
-            && tokenizer.has_think_tokens
-            && think_tokens >= 64
-            && (detect_repetition_loop(&recent_tokens, 1, 4, 8)
-                || detect_repetition_loop(&recent_tokens, 5, 64, 4));
+        let think_looping =
+            in_think && tokenizer.has_think_tokens && is_think_looping(&recent_tokens, think_tokens);
         if in_think
             && tokenizer.has_think_tokens
             && next_id as u32 != tokenizer.think_end_id
@@ -1335,10 +1429,7 @@ fn handle_job(
             }
             // Break degenerate repetition loops outside `<think>` so a stuck
             // response or unclosed `<tool_call>` cannot stall until `max_new`.
-            if !in_think
-                && (detect_repetition_loop(&recent_tokens, 1, 3, 24)
-                    || detect_repetition_loop(&recent_tokens, 4, 64, 6))
-            {
+            if !in_think && is_output_looping(&recent_tokens) {
                 finish_reason = "stop".to_string();
                 break;
             }
@@ -1543,6 +1634,8 @@ struct ActiveSlot {
     max_new: usize,
     temperature: f32,
     top_p: f32,
+    top_k: Option<usize>,
+    presence_penalty: f32,
     completion_tokens: usize,
     in_think: bool,
     think_tokens: usize,
@@ -1609,6 +1702,8 @@ fn admit_generic_slot(
         .min(model.max_position_embeddings.saturating_sub(prompt_len).max(1));
     let temperature = job.req.temperature.unwrap_or(0.0);
     let top_p = job.req.top_p.unwrap_or(1.0);
+    let top_k = job.req.top_k;
+    let presence_penalty = job.req.presence_penalty.unwrap_or(0.0).clamp(0.0, 2.0);
 
     let mut cache = prefix_cache
         .lookup(&prompt_tokens)
@@ -1707,6 +1802,8 @@ fn admit_generic_slot(
         max_new,
         temperature,
         top_p,
+        top_k,
+        presence_penalty,
         completion_tokens: 0,
         in_think: enable_thinking,
         think_tokens: 0,
@@ -1846,7 +1943,9 @@ fn handle_generic_batch(
 
         // Sample next token for every active slot. When all active slots are greedy,
         // fuse their GPU argmax evaluations into a single `eval_many` roundtrip.
-        let all_greedy = active.iter().all(|s| s.temperature <= 1e-4);
+        let all_greedy = active
+            .iter()
+            .all(|s| s.temperature <= 1e-4 && s.presence_penalty <= 1e-4);
         let sampled: Vec<i32> = if all_greedy {
             let argmaxes: Vec<Array> = active.iter().map(|s| s.logits.argmax(-1)).collect();
             let refs: Vec<&Array> = argmaxes.iter().collect();
@@ -1855,7 +1954,16 @@ fn handle_generic_batch(
         } else {
             active
                 .iter()
-                .map(|s| sample_token(&s.logits, s.temperature, s.top_p, None))
+                .map(|s| {
+                    sample_token(
+                        &s.logits,
+                        s.temperature,
+                        s.top_p,
+                        s.top_k,
+                        s.presence_penalty,
+                        &s.recent_tokens,
+                    )
+                })
                 .collect()
         };
 
@@ -1875,9 +1983,7 @@ fn handle_generic_batch(
             }
             let think_looping = slot.in_think
                 && tokenizer.has_think_tokens
-                && slot.think_tokens >= 64
-                && (detect_repetition_loop(&slot.recent_tokens, 1, 4, 8)
-                    || detect_repetition_loop(&slot.recent_tokens, 5, 64, 4));
+                && is_think_looping(&slot.recent_tokens, slot.think_tokens);
             if slot.in_think
                 && tokenizer.has_think_tokens
                 && next_id as u32 != tokenizer.think_end_id
@@ -1939,11 +2045,7 @@ fn handle_generic_batch(
                         }
                     }
                 }
-                if !stopped
-                    && !slot.in_think
-                    && (detect_repetition_loop(&slot.recent_tokens, 1, 3, 24)
-                        || detect_repetition_loop(&slot.recent_tokens, 4, 64, 6))
-                {
+                if !stopped && !slot.in_think && is_output_looping(&slot.recent_tokens) {
                     slot.finish_reason = "stop".to_string();
                     stopped = true;
                 }
@@ -2389,6 +2491,7 @@ mod tests {
             temperature: None,
             top_p: None,
             top_k: None,
+            presence_penalty: None,
             stop: None,
             response_format: None,
             tools: None,
@@ -2462,5 +2565,37 @@ mod tests {
         // Single-token stutter (8x) triggers short-period detector.
         let stutter = vec![42; 8];
         assert!(detect_repetition_loop(&stutter, 1, 4, 8));
+    }
+
+    #[test]
+    fn detect_ngram_repetition_catches_alternating_paragraph_loops() {
+        let a: Vec<i32> = (100..112).collect();
+        let b: Vec<i32> = (200..208).collect();
+        let c: Vec<i32> = (300..308).collect();
+        // A B A C A: only 3 occurrences of A -> not yet 4.
+        let mut seq = Vec::new();
+        seq.extend_from_slice(&a);
+        seq.extend_from_slice(&b);
+        seq.extend_from_slice(&a);
+        seq.extend_from_slice(&c);
+        seq.extend_from_slice(&a);
+        assert!(!detect_repetition_loop(&seq, 5, 64, 4));
+        assert!(!detect_ngram_repetition(&seq, 12, 512, 4));
+        // A B A C A B A: 4th non-consecutive occurrence of A triggers detection.
+        seq.extend_from_slice(&b);
+        seq.extend_from_slice(&a);
+        assert!(!detect_repetition_loop(&seq, 5, 64, 4));
+        assert!(detect_ngram_repetition(&seq, 12, 512, 4));
+    }
+
+    #[test]
+    fn apply_presence_penalty_penalizes_each_seen_token_once() {
+        let mut logits = vec![1.0, 5.0, 4.5, 2.0];
+        // Token 1 appears 3 times in history, but presence_penalty subtracts once.
+        apply_presence_penalty(&mut logits, &[1, 1, 1, 3], 1.0);
+        assert!((logits[1] - 4.0).abs() < 1e-6);
+        assert!((logits[2] - 4.5).abs() < 1e-6);
+        assert!((logits[3] - 1.0).abs() < 1e-6);
+        assert_eq!(sample_from_logits_slice(&logits, 0.0, 1.0, 0.5), 2);
     }
 }
