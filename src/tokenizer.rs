@@ -26,6 +26,7 @@ struct AddedToken {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ChatFormat {
     ChatML,
+    ChatMLXml,
     Llama3,
     Gemma,
     Phi3,
@@ -440,6 +441,9 @@ impl Tokenizer {
             return ChatFormat::DeepSeek;
         }
         if self.has_special("<|im_start|>") {
+            if model_type.starts_with("qwen4") || model_type.starts_with("qwen3_5") {
+                return ChatFormat::ChatMLXml;
+            }
             return ChatFormat::ChatML;
         }
         if self.has_special("<|start_header_id|>") {
@@ -789,6 +793,7 @@ pub fn format_chat_prompt(
 fn build_system_with_tools(
     messages: &[ChatMessage],
     tools: Option<&[serde_json::Value]>,
+    xml_tools: bool,
 ) -> (String, usize) {
     let mut sys_text = String::new();
     let mut start_idx = 0;
@@ -810,13 +815,17 @@ fn build_system_with_tools(
                     sys_text.push('\n');
                 }
             }
-            sys_text.push_str("</tools>\n\nFor each function call, return a json object with function name and arguments within <tool_call></tool_call> XML tags:\n<tool_call>\n{\"name\": <function-name>, \"arguments\": <args-json-object>}\n</tool_call>");
+            if xml_tools {
+                sys_text.push_str("</tools>\n\nIf you choose to call a function, use exactly this format:\n<tool_call>\n<function={function-name}>\n<parameter={parameter-name}>\n{parameter-value}\n</parameter>\n</function>\n</tool_call>");
+            } else {
+                sys_text.push_str("</tools>\n\nFor each function call, return a json object with function name and arguments within <tool_call></tool_call> XML tags:\n<tool_call>\n{\"name\": <function-name>, \"arguments\": <args-json-object>}\n</tool_call>");
+            }
         }
     }
     (sys_text, start_idx)
 }
 
-fn append_assistant_body(out: &mut String, m: &ChatMessage) {
+fn append_assistant_body_with_style(out: &mut String, m: &ChatMessage, xml_tools: bool) {
     let text = extract_text_content(&m.content);
     if !text.is_empty() {
         out.push_str(&text);
@@ -826,17 +835,42 @@ fn append_assistant_body(out: &mut String, m: &ChatMessage) {
             if !out.ends_with('\n') {
                 out.push('\n');
             }
-            let args_val: serde_json::Value = serde_json::from_str(&tc.function.arguments)
-                .unwrap_or_else(|_| serde_json::Value::String(tc.function.arguments.clone()));
-            let obj = serde_json::json!({
-                "name": tc.function.name,
-                "arguments": args_val
-            });
-            out.push_str("<tool_call>\n");
-            out.push_str(&obj.to_string());
-            out.push_str("\n</tool_call>");
+            if xml_tools {
+                out.push_str("<tool_call>\n<function=");
+                out.push_str(&tc.function.name);
+                out.push_str(">\n");
+                if let Ok(serde_json::Value::Object(map)) =
+                    serde_json::from_str::<serde_json::Value>(&tc.function.arguments)
+                {
+                    for (k, v) in map {
+                        out.push_str("<parameter=");
+                        out.push_str(&k);
+                        out.push_str(">\n");
+                        match v {
+                            serde_json::Value::String(s) => out.push_str(&s),
+                            other => out.push_str(&other.to_string()),
+                        }
+                        out.push_str("\n</parameter>\n");
+                    }
+                }
+                out.push_str("</function>\n</tool_call>");
+            } else {
+                let args_val: serde_json::Value = serde_json::from_str(&tc.function.arguments)
+                    .unwrap_or_else(|_| serde_json::Value::String(tc.function.arguments.clone()));
+                let obj = serde_json::json!({
+                    "name": tc.function.name,
+                    "arguments": args_val
+                });
+                out.push_str("<tool_call>\n");
+                out.push_str(&obj.to_string());
+                out.push_str("\n</tool_call>");
+            }
         }
     }
+}
+
+fn append_assistant_body(out: &mut String, m: &ChatMessage) {
+    append_assistant_body_with_style(out, m, false);
 }
 
 /// Render OpenAI messages + tools into the model's native chat template.
@@ -848,11 +882,12 @@ pub fn format_chat_prompt_for(
     has_think_tokens: bool,
     bos_token: Option<&str>,
 ) -> String {
-    let (sys_text, start_idx) = build_system_with_tools(messages, tools);
+    let xml_tools = matches!(format, ChatFormat::ChatMLXml);
+    let (sys_text, start_idx) = build_system_with_tools(messages, tools, xml_tools);
     let mut out = String::new();
 
     match format {
-        ChatFormat::ChatML => {
+        ChatFormat::ChatML | ChatFormat::ChatMLXml => {
             if let Some(bos) = bos_token {
                 if bos == "<|startoftext|>" {
                     out.push_str(bos);
@@ -874,7 +909,7 @@ pub fn format_chat_prompt_for(
                     }
                     "assistant" => {
                         out.push_str("<|im_start|>assistant\n");
-                        append_assistant_body(&mut out, m);
+                        append_assistant_body_with_style(&mut out, m, xml_tools);
                         out.push_str("<|im_end|>\n");
                     }
                     "tool" => {
@@ -1181,8 +1216,33 @@ fn parse_json_tool_call(body: &str) -> Option<(String, String)> {
     } else {
         trimmed
     };
-    let val = serde_json::from_str::<serde_json::Value>(json_str).ok()?;
-    let name = val.get("name")?.as_str()?.to_string();
+    let val = if let Ok(v) = serde_json::from_str::<serde_json::Value>(json_str) {
+        v
+    } else {
+        // Defensive recovery for hybrid XML+JSON output, e.g.
+        // `<function{"arguments":...,"name":"bash"}\n</parameter>\n</function>`.
+        let brace = json_str.find('{')?;
+        let prefix = json_str[..brace].trim();
+        if !prefix.is_empty() && prefix != "<function" {
+            return None;
+        }
+        let mut de = serde_json::Deserializer::from_str(&json_str[brace..])
+            .into_iter::<serde_json::Value>();
+        let v = de.next()?.ok()?;
+        let rest = &json_str[brace + de.byte_offset()..];
+        let rest_clean = rest
+            .replace("</parameter>", "")
+            .replace("</function>", "")
+            .replace("```", "");
+        if !rest_clean.trim().is_empty() {
+            return None;
+        }
+        v
+    };
+    let name = val.get("name")?.as_str()?.trim().to_string();
+    if name.is_empty() {
+        return None;
+    }
     let args = match val.get("arguments") {
         Some(serde_json::Value::String(s)) => s.clone(),
         Some(v) => v.to_string(),
@@ -1393,5 +1453,71 @@ mod tests {
         assert!(prompt.contains("Merhaba dünya"));
         // Consecutive tool messages share a single `<|im_start|>user` turn.
         assert!(prompt.contains("<|im_start|>user\n<tool_response>\nres1\n</tool_response>\n<tool_response>\nres2\n</tool_response><|im_end|>"));
+    }
+
+    #[test]
+    fn chatml_xml_formats_native_qwen4_tools_and_history() {
+        let msgs = vec![
+            ChatMessage {
+                role: "system".into(),
+                content: serde_json::json!("Be brief."),
+                tool_calls: None,
+                tool_call_id: None,
+                name: None,
+            },
+            ChatMessage {
+                role: "user".into(),
+                content: serde_json::json!("Check git status"),
+                tool_calls: None,
+                tool_call_id: None,
+                name: None,
+            },
+            ChatMessage {
+                role: "assistant".into(),
+                content: serde_json::json!(""),
+                tool_calls: Some(vec![ToolCallMsg {
+                    id: "call_1".into(),
+                    r#type: "function".into(),
+                    function: ToolCallFn {
+                        name: "bash".into(),
+                        arguments: r#"{"command":"git status","timeout":15000}"#.into(),
+                    },
+                }]),
+                tool_call_id: None,
+                name: None,
+            },
+        ];
+        let tools = vec![serde_json::json!({"type": "function", "function": {"name": "bash"}})];
+        let prompt = format_chat_prompt_for(
+            &msgs,
+            Some(&tools),
+            true,
+            ChatFormat::ChatMLXml,
+            true,
+            None,
+        );
+        assert!(prompt.contains("If you choose to call a function, use exactly this format:\n<tool_call>\n<function={function-name}>"));
+        assert!(!prompt.contains("return a json object with function name"));
+        assert!(prompt.contains("<tool_call>\n<function=bash>\n<parameter=command>\ngit status\n</parameter>\n<parameter=timeout>\n15000\n</parameter>\n</function>\n</tool_call>"));
+    }
+
+    #[test]
+    fn parses_hybrid_xml_json_tool_calls() {
+        let hybrid_a = "<tool_call>\n{\"arguments\":{\"command\":\"git status\",\"timeout\":15000},\"name\":\"bash\"}\n</parameter>\n</function>\n</tool_call>";
+        let (text_a, calls_a) = parse_tool_calls(hybrid_a);
+        assert!(text_a.is_empty());
+        assert_eq!(calls_a.len(), 1);
+        assert_eq!(calls_a[0].function.name, "bash");
+        let parsed_a: serde_json::Value = serde_json::from_str(&calls_a[0].function.arguments).unwrap();
+        assert_eq!(parsed_a["command"], "git status");
+        assert_eq!(parsed_a["timeout"], 15000);
+
+        let hybrid_b = "<tool_call>\n<function{\"arguments\":{\"command\":\"git rev-parse master\"},\"name\":\"bash\"}\n</parameter>\n</function>\n</tool_call>";
+        let (text_b, calls_b) = parse_tool_calls(hybrid_b);
+        assert!(text_b.is_empty());
+        assert_eq!(calls_b.len(), 1);
+        assert_eq!(calls_b[0].function.name, "bash");
+        let parsed_b: serde_json::Value = serde_json::from_str(&calls_b[0].function.arguments).unwrap();
+        assert_eq!(parsed_b["command"], "git rev-parse master");
     }
 }
