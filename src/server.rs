@@ -382,6 +382,116 @@ pub(crate) fn apply_presence_penalty(vals: &mut [f32], seen_tokens: &[i32], pena
     }
 }
 
+pub(crate) fn apply_presence_penalty_candidates(
+    idxs: &[i32],
+    vals: &mut [f32],
+    seen_tokens: &[i32],
+    penalty: f32,
+) {
+    if penalty <= 0.0 || seen_tokens.is_empty() {
+        return;
+    }
+    let seen: std::collections::HashSet<i32> = seen_tokens.iter().copied().filter(|&t| t >= 0).collect();
+    for (&tok, val) in idxs.iter().zip(vals.iter_mut()) {
+        if seen.contains(&tok) {
+            *val -= penalty;
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct SamplingDefaults {
+    pub temperature: f32,
+    pub top_p: f32,
+    pub top_k: Option<usize>,
+    pub presence_penalty: f32,
+}
+
+impl Default for SamplingDefaults {
+    fn default() -> Self {
+        Self {
+            temperature: 0.0,
+            top_p: 1.0,
+            top_k: None,
+            presence_penalty: 0.0,
+        }
+    }
+}
+
+impl SamplingDefaults {
+    pub(crate) fn load(model_dir: &std::path::Path) -> Self {
+        let Ok(text) = std::fs::read_to_string(model_dir.join("generation_config.json")) else {
+            return Self::default();
+        };
+        let Ok(cfg) = serde_json::from_str::<serde_json::Value>(&text) else {
+            return Self::default();
+        };
+        if cfg.get("do_sample").and_then(|v| v.as_bool()) == Some(false) {
+            return Self::default();
+        }
+        let temperature = cfg
+            .get("temperature")
+            .and_then(|v| v.as_f64())
+            .map(|v| (v as f32).clamp(0.0, 2.0))
+            .unwrap_or(0.0);
+        if temperature <= 1e-4 {
+            return Self::default();
+        }
+        let top_p = cfg
+            .get("top_p")
+            .and_then(|v| v.as_f64())
+            .map(|v| (v as f32).clamp(1e-4, 1.0))
+            .unwrap_or(1.0);
+        let top_k = cfg
+            .get("top_k")
+            .and_then(|v| v.as_u64())
+            .filter(|&k| k > 0)
+            .map(|k| k as usize);
+        let presence_penalty = cfg
+            .get("presence_penalty")
+            .and_then(|v| v.as_f64())
+            .map(|v| (v as f32).clamp(0.0, 2.0))
+            .unwrap_or(0.0);
+        Self {
+            temperature,
+            top_p,
+            top_k,
+            presence_penalty,
+        }
+    }
+
+    /// Resolve effective `(temperature, top_p, top_k, presence_penalty)` for a request.
+    /// Explicit `req.temperature` (e.g. `0.0` for deterministic tests/benchmarks) is always
+    /// honored verbatim; when omitted, model `generation_config.json` defaults apply (plus
+    /// a mild `0.5` presence penalty on thinking turns to prevent quantized decode loops).
+    pub(crate) fn resolve(
+        &self,
+        req: &ChatCompletionRequest,
+        enable_thinking: bool,
+    ) -> (f32, f32, Option<usize>, f32) {
+        if let Some(temp) = req.temperature {
+            let temp = temp.max(0.0);
+            let greedy = temp <= 1e-4;
+            let top_p = req.top_p.unwrap_or(if greedy { 1.0 } else { self.top_p });
+            let top_k = req.top_k.or(if greedy { None } else { self.top_k });
+            let penalty = req.presence_penalty.unwrap_or(0.0).clamp(0.0, 2.0);
+            return (temp, top_p, top_k, penalty);
+        }
+        let temp = self.temperature;
+        let top_p = req.top_p.unwrap_or(self.top_p);
+        let top_k = req.top_k.or(self.top_k);
+        let default_penalty = if self.presence_penalty > 0.0 {
+            self.presence_penalty
+        } else if enable_thinking && temp > 1e-4 {
+            0.5
+        } else {
+            0.0
+        };
+        let penalty = req.presence_penalty.unwrap_or(default_penalty).clamp(0.0, 2.0);
+        (temp, top_p, top_k, penalty)
+    }
+}
+
 fn next_rand_unit_f32() -> f32 {
     let nanos = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -459,26 +569,8 @@ fn sample_token(
     presence_penalty: f32,
     seen_tokens: &[i32],
 ) -> i32 {
-    if presence_penalty > 0.0 && !seen_tokens.is_empty() {
-        let mut vals = logits_1d.to_vec_f32();
-        apply_presence_penalty(&mut vals, seen_tokens, presence_penalty);
-        if temperature > 1e-4 {
-            if let Some(tk) = top_k.filter(|&tk| tk > 0 && tk < vals.len()) {
-                let mut idx_vals: Vec<(usize, f32)> = vals.iter().copied().enumerate().collect();
-                idx_vals.select_nth_unstable_by(tk - 1, |a, b| {
-                    b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal)
-                });
-                idx_vals.truncate(tk);
-                let top_vals: Vec<f32> = idx_vals.iter().map(|&(_, v)| v).collect();
-                let local =
-                    sample_from_logits_slice(&top_vals, temperature, top_p, next_rand_unit_f32())
-                        as usize;
-                return idx_vals.get(local).map(|&(i, _)| i as i32).unwrap_or(0);
-            }
-        }
-        return sample_from_logits_slice(&vals, temperature, top_p, next_rand_unit_f32());
-    }
-    if temperature <= 1e-4 {
+    let apply_penalty = presence_penalty > 0.0 && !seen_tokens.is_empty();
+    if !apply_penalty && temperature <= 1e-4 {
         return logits_1d.argmax(-1).item_i32();
     }
     let vocab = logits_1d.dim(0);
@@ -488,17 +580,42 @@ fn sample_token(
         .filter(|&tk| tk > 0)
         .map(|tk| (tk as i32).min(vocab))
         .unwrap_or_else(|| 128i32.min(vocab));
-    if vocab > k {
+    let k_cand = if apply_penalty {
+        (k.saturating_mul(4)).max(128).min(vocab)
+    } else {
+        k
+    };
+    if vocab > k_cand {
         let neg = logits_1d.neg();
-        let top_idx = neg.argpartition(k - 1, 0).slice(&[0], &[k]);
+        let top_idx = neg.argpartition(k_cand - 1, 0).slice(&[0], &[k_cand]);
         let top_vals = logits_1d.take(&top_idx, 0);
         Array::eval_many(&[&top_idx, &top_vals]);
         let idxs = top_idx.to_vec_i32();
-        let vals = top_vals.to_vec_f32();
+        let mut vals = top_vals.to_vec_f32();
+        if apply_penalty {
+            apply_presence_penalty_candidates(&idxs, &mut vals, seen_tokens, presence_penalty);
+            if k < k_cand {
+                let mut pairs: Vec<(i32, f32)> =
+                    idxs.into_iter().zip(vals.into_iter()).collect();
+                let ku = k as usize;
+                pairs.select_nth_unstable_by(ku - 1, |a, b| {
+                    b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal)
+                });
+                pairs.truncate(ku);
+                let top_v: Vec<f32> = pairs.iter().map(|&(_, v)| v).collect();
+                let local =
+                    sample_from_logits_slice(&top_v, temperature, top_p, next_rand_unit_f32())
+                        as usize;
+                return pairs.get(local).map(|&(id, _)| id).unwrap_or(0);
+            }
+        }
         let local = sample_from_logits_slice(&vals, temperature, top_p, next_rand_unit_f32()) as usize;
         return idxs.get(local).copied().unwrap_or(0);
     }
-    let vals = logits_1d.to_vec_f32();
+    let mut vals = logits_1d.to_vec_f32();
+    if apply_penalty {
+        apply_presence_penalty(&mut vals, seen_tokens, presence_penalty);
+    }
     sample_from_logits_slice(&vals, temperature, top_p, next_rand_unit_f32())
 }
 
@@ -675,6 +792,7 @@ pub async fn run_server(cfg: EngineConfig) -> Result<(), Box<dyn std::error::Err
         // Bound MLX's idle Metal buffer cache so freed intermediates do not bloat
         // unified memory and trigger false macOS Soft memory pressure.
         mlx::set_cache_limit(METAL_CACHE_LIMIT_BYTES);
+        let sampling_defaults = SamplingDefaults::load(&worker_cfg.model_dir);
         let initial_slots = initial_expert_slots(
             MemorySample::sample_macos(),
             256,
@@ -812,6 +930,7 @@ pub async fn run_server(cfg: EngineConfig) -> Result<(), Box<dyn std::error::Err
                         &mut prefix_cache,
                         &mut monitor,
                         &worker_cfg,
+                        sampling_defaults,
                         telemetry_path.as_ref(),
                         &expert_slots_worker,
                         job,
@@ -823,6 +942,7 @@ pub async fn run_server(cfg: EngineConfig) -> Result<(), Box<dyn std::error::Err
                         &tokenizer,
                         &mut prefix_cache,
                         &mut monitor,
+                        sampling_defaults,
                         telemetry_path.as_ref(),
                         &mut job_rx,
                         job,
@@ -898,6 +1018,7 @@ fn handle_job(
     prefix_cache: &mut PrefixCache,
     monitor: &mut MemoryMonitor,
     cfg: &EngineConfig,
+    sampling_defaults: SamplingDefaults,
     telemetry_path: Option<&PathBuf>,
     expert_slots_atomic: &AtomicUsize,
     job: WorkerJob,
@@ -1284,10 +1405,8 @@ fn handle_job(
         .or(job.req.max_tokens)
         .unwrap_or(DEFAULT_MAX_NEW_TOKENS)
         .min(model.max_position_embeddings().saturating_sub(prompt_len).max(1));
-    let temperature = job.req.temperature.unwrap_or(0.0);
-    let top_p = job.req.top_p.unwrap_or(1.0);
-    let top_k = job.req.top_k;
-    let presence_penalty = job.req.presence_penalty.unwrap_or(0.0).clamp(0.0, 2.0);
+    let (temperature, top_p, top_k, presence_penalty) =
+        sampling_defaults.resolve(&job.req, enable_thinking);
     let stop_seqs: Vec<String> = job
         .req
         .stop
@@ -1653,6 +1772,7 @@ fn admit_generic_slot(
     tokenizer: &Tokenizer,
     prefix_cache: &mut PrefixCache,
     monitor: &mut MemoryMonitor,
+    sampling_defaults: SamplingDefaults,
     telemetry_path: Option<&PathBuf>,
     job: WorkerJob,
 ) -> Option<ActiveSlot> {
@@ -1700,10 +1820,8 @@ fn admit_generic_slot(
         .or(job.req.max_tokens)
         .unwrap_or(DEFAULT_MAX_NEW_TOKENS)
         .min(model.max_position_embeddings.saturating_sub(prompt_len).max(1));
-    let temperature = job.req.temperature.unwrap_or(0.0);
-    let top_p = job.req.top_p.unwrap_or(1.0);
-    let top_k = job.req.top_k;
-    let presence_penalty = job.req.presence_penalty.unwrap_or(0.0).clamp(0.0, 2.0);
+    let (temperature, top_p, top_k, presence_penalty) =
+        sampling_defaults.resolve(&job.req, enable_thinking);
 
     let mut cache = prefix_cache
         .lookup(&prompt_tokens)
@@ -1902,6 +2020,7 @@ fn handle_generic_batch(
     tokenizer: &Tokenizer,
     prefix_cache: &mut PrefixCache,
     monitor: &mut MemoryMonitor,
+    sampling_defaults: SamplingDefaults,
     telemetry_path: Option<&PathBuf>,
     job_rx: &mut mpsc::Receiver<WorkerJob>,
     first_job: WorkerJob,
@@ -1912,6 +2031,7 @@ fn handle_generic_batch(
         tokenizer,
         prefix_cache,
         monitor,
+        sampling_defaults,
         telemetry_path,
         first_job,
     ) {
@@ -1931,6 +2051,7 @@ fn handle_generic_batch(
                         tokenizer,
                         prefix_cache,
                         monitor,
+                        sampling_defaults,
                         telemetry_path,
                         new_job,
                     ) {
@@ -2597,5 +2718,48 @@ mod tests {
         assert!((logits[2] - 4.5).abs() < 1e-6);
         assert!((logits[3] - 1.0).abs() < 1e-6);
         assert_eq!(sample_from_logits_slice(&logits, 0.0, 1.0, 0.5), 2);
+    }
+
+    #[test]
+    fn sampling_defaults_honor_generation_config_and_explicit_greedy() {
+        let defaults = SamplingDefaults {
+            temperature: 1.0,
+            top_p: 0.95,
+            top_k: Some(20),
+            presence_penalty: 0.0,
+        };
+        let mut req = ChatCompletionRequest {
+            model: None,
+            messages: vec![],
+            stream: false,
+            max_tokens: None,
+            max_completion_tokens: None,
+            temperature: None,
+            top_p: None,
+            top_k: None,
+            presence_penalty: None,
+            stop: None,
+            response_format: None,
+            tools: None,
+            reasoning_effort: None,
+            enable_thinking: None,
+            chat_template_kwargs: None,
+        };
+        // Omitted temperature uses generation_config defaults + 0.5 presence_penalty when thinking.
+        let (t, p, k, pen) = defaults.resolve(&req, true);
+        assert!((t - 1.0).abs() < 1e-6);
+        assert!((p - 0.95).abs() < 1e-6);
+        assert_eq!(k, Some(20));
+        assert!((pen - 0.5).abs() < 1e-6);
+        // Non-thinking without configured penalty stays 0.0.
+        let (_, _, _, pen_no_think) = defaults.resolve(&req, false);
+        assert_eq!(pen_no_think, 0.0);
+        // Explicit temperature=0.0 stays pure greedy (0.0 penalty) so MTP & deterministic tests hold.
+        req.temperature = Some(0.0);
+        let (t0, p0, k0, pen0) = defaults.resolve(&req, true);
+        assert_eq!(t0, 0.0);
+        assert_eq!(p0, 1.0);
+        assert_eq!(k0, None);
+        assert_eq!(pen0, 0.0);
     }
 }
