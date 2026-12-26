@@ -773,6 +773,107 @@ fn extract_text_content(v: &serde_json::Value) -> String {
     }
 }
 
+/// Replace multimodal content arrays (`image_url` / `video_url`) with Qwen4 vision
+/// delimiter and pad tokens (`<|vision_start|><|image_pad|>...<|vision_end|>` and
+/// timestamped `<t seconds><|vision_start|><|video_pad|>...<|vision_end|>`).
+pub fn expand_multimodal_messages(
+    messages: &[ChatMessage],
+    visuals: &[crate::media::PreparedVisual],
+    merge_size: usize,
+) -> Vec<ChatMessage> {
+    let mut vis_idx = 0usize;
+    messages
+        .iter()
+        .map(|m| {
+            let Some(arr) = m.content.as_array() else {
+                return m.clone();
+            };
+            let mut text = String::new();
+            for part in arr {
+                if let Some(t) = part.get("text").and_then(|x| x.as_str()) {
+                    text.push_str(t);
+                } else if crate::media::parse_media_part(part).is_some() {
+                    if let Some(vis) = visuals.get(vis_idx) {
+                        vis_idx += 1;
+                        if vis.is_video {
+                            let per_frame = vis.tokens_per_frame(merge_size);
+                            for frame_idx in 0..vis.grid_thw.0 {
+                                let ts = vis.timestamps.get(frame_idx).copied().unwrap_or(0.0);
+                                text.push_str(&format!("<{ts:.1} seconds><|vision_start|>"));
+                                for _ in 0..per_frame {
+                                    text.push_str("<|video_pad|>");
+                                }
+                                text.push_str("<|vision_end|>");
+                            }
+                        } else {
+                            let n_tok = vis.total_tokens(merge_size);
+                            text.push_str("<|vision_start|>");
+                            for _ in 0..n_tok {
+                                text.push_str("<|image_pad|>");
+                            }
+                            text.push_str("<|vision_end|>");
+                        }
+                    }
+                }
+            }
+            let mut cloned = m.clone();
+            cloned.content = serde_json::Value::String(text);
+            cloned
+        })
+        .collect()
+}
+
+/// Compute 3D M-RoPE `(pos_t, pos_h, pos_w)` and `rope_delta` for a tokenized Qwen4 multimodal prompt.
+pub fn compute_qwen4_mrope_positions(
+    tokens: &[i32],
+    visuals: &[crate::media::PreparedVisual],
+    merge_size: usize,
+    image_token_id: i32,
+    video_token_id: i32,
+) -> (Vec<i32>, Vec<i32>, Vec<i32>, i32) {
+    // Flatten visual items into per-frame `(merged_h, merged_w)` blocks in prompt order.
+    let mut frame_grids: Vec<(usize, usize)> = Vec::new();
+    for v in visuals {
+        let hw = v.merged_hw(merge_size);
+        for _ in 0..v.grid_thw.0 {
+            frame_grids.push(hw);
+        }
+    }
+    let mut pos_t = Vec::with_capacity(tokens.len());
+    let mut pos_h = Vec::with_capacity(tokens.len());
+    let mut pos_w = Vec::with_capacity(tokens.len());
+    let mut cur_pos: i32 = 0;
+    let mut grid_idx = 0usize;
+    let mut i = 0usize;
+    while i < tokens.len() {
+        let tok = tokens[i];
+        if (tok == image_token_id || tok == video_token_id) && grid_idx < frame_grids.len() {
+            let (mh, mw) = frame_grids[grid_idx];
+            let block_len = mh * mw;
+            if i + block_len <= tokens.len() {
+                for r in 0..mh {
+                    for c in 0..mw {
+                        pos_t.push(cur_pos);
+                        pos_h.push(cur_pos + r as i32);
+                        pos_w.push(cur_pos + c as i32);
+                    }
+                }
+                cur_pos += mh.max(mw) as i32;
+                grid_idx += 1;
+                i += block_len;
+                continue;
+            }
+        }
+        pos_t.push(cur_pos);
+        pos_h.push(cur_pos);
+        pos_w.push(cur_pos);
+        cur_pos += 1;
+        i += 1;
+    }
+    let rope_delta = cur_pos - tokens.len() as i32;
+    (pos_t, pos_h, pos_w, rope_delta)
+}
+
 /// Render OpenAI messages + tools into Qwen3/Qwen4 ChatML format.
 #[allow(dead_code)]
 pub fn format_chat_prompt(

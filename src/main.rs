@@ -4,15 +4,18 @@ mod dense;
 mod experts;
 mod generic;
 mod kv_cache;
+mod media;
 mod memory;
 mod mlx;
 mod qwen4;
 mod safetensors;
 mod server;
 mod tokenizer;
+mod vision;
 
 use server::EngineConfig;
 use std::path::PathBuf;
+use vision::VisionMode;
 
 fn usage() -> ! {
     eprintln!(
@@ -48,6 +51,7 @@ async fn main() {
         .ok()
         .and_then(|s| s.parse().ok());
     let mut idle_unload_secs: u64 = 0;
+    let mut vision_mode = VisionMode::Lazy;
 
     let mut i = 0;
     while i < args.len() {
@@ -91,8 +95,17 @@ async fn main() {
                 }
             }
             "--vision" => {
-                // Accepted for CLI compatibility; text-first engine ignores vision mode.
                 i += 1;
+                if let Some(v) = args.get(i) {
+                    vision_mode = match v.as_str() {
+                        "off" | "none" | "false" | "0" => VisionMode::Off,
+                        "lazy" | "on" | "true" | "1" => VisionMode::Lazy,
+                        other => {
+                            eprintln!("Unknown --vision mode: {other} (expected off|lazy)");
+                            usage();
+                        }
+                    };
+                }
             }
             "-h" | "--help" => usage(),
             other => {
@@ -118,6 +131,7 @@ async fn main() {
         ssd_max_gb,
         pinned_expert_slots,
         idle_unload_secs,
+        vision_mode,
     };
 
     if let Err(e) = server::run_server(cfg).await {

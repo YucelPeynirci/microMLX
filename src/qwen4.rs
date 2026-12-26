@@ -12,8 +12,10 @@ use crate::safetensors::SafetensorsStore;
 use serde::Deserialize;
 use std::collections::HashMap;
 use std::io;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
+
+use crate::vision::{Qwen4VisionTower, VisionConfig};
 
 #[allow(dead_code)]
 #[derive(Debug, Clone, Deserialize)]
@@ -21,16 +23,37 @@ pub struct ModelConfigFile {
     pub model_type: String,
     pub text_config: TextConfig,
     #[serde(default)]
+    pub vision_config: Option<VisionConfig>,
+    #[serde(default = "default_vision_start_id")]
+    pub vision_start_token_id: i32,
+    #[serde(default = "default_vision_end_id")]
+    pub vision_end_token_id: i32,
+    #[serde(default = "default_image_token_id")]
+    pub image_token_id: i32,
+    #[serde(default = "default_video_token_id")]
+    pub video_token_id: i32,
+    #[serde(default)]
     pub quantization: Option<serde_json::Value>,
     #[serde(default)]
     pub quantization_config: Option<serde_json::Value>,
 }
+
+fn default_vision_start_id() -> i32 { 248053 }
+fn default_vision_end_id() -> i32 { 248054 }
+fn default_image_token_id() -> i32 { 248056 }
+fn default_video_token_id() -> i32 { 248057 }
 
 #[derive(Debug, Clone, Deserialize)]
 pub struct RopeParams {
     pub rope_theta: f32,
     #[serde(default = "default_one_f32")]
     pub partial_rotary_factor: f32,
+    #[serde(default = "default_mrope_section")]
+    pub mrope_section: [usize; 3],
+}
+
+fn default_mrope_section() -> [usize; 3] {
+    [11, 11, 10]
 }
 
 fn default_one_f32() -> f32 {
@@ -538,7 +561,12 @@ impl PleLayer {
         })
     }
 
-    fn lookup_embeddings(&self, ids: &[i32], cache: &mut LinearCache) -> io::Result<Array> {
+    fn lookup_embeddings(
+        &self,
+        ids: &[i32],
+        cache: &mut LinearCache,
+        save_after_first: Option<&mut LinearCache>,
+    ) -> io::Result<Array> {
         let s = ids.len();
         let n = self.ngram_size;
         let eos = self.eos_token_id;
@@ -555,6 +583,13 @@ impl PleLayer {
         history.extend_from_slice(&prev);
         for &id in ids {
             history.push(id as i64);
+        }
+        if let Some(snap) = save_after_first {
+            if s >= 2 {
+                let first_prev: Vec<i32> = history[1..n].iter().map(|&v| v as i32).collect();
+                snap.ple_ngram_prev = Some(Array::from_i32_slice(&first_prev, &[1, (n - 1) as i32]));
+                snap.ple_ngram_prev_cpu = Some(first_prev);
+            }
         }
         // Save last n-1 tokens into both CPU shadow cache and MLX array (for SSD persistence).
         prev = history[history.len() - (n - 1)..].to_vec();
@@ -630,10 +665,16 @@ impl PleLayer {
         Ok(deq.reshape(&[1, s as i32, self.ngram_heads as i32 * head_dim]))
     }
 
-    fn forward(&self, hidden: &Array, ids: &[i32], cache: &mut LinearCache) -> io::Result<Array> {
+    fn forward(
+        &self,
+        hidden: &Array,
+        ids: &[i32],
+        cache: &mut LinearCache,
+        mut save_after_first: Option<&mut LinearCache>,
+    ) -> io::Result<Array> {
         let b = hidden.dim(0);
         let s = hidden.dim(1);
-        let emb = self.lookup_embeddings(ids, cache)?;
+        let emb = self.lookup_embeddings(ids, cache, save_after_first.as_deref_mut())?;
 
         let key = grouped_rms_norm(&self.key_proj.forward(&emb), &self.norm_key, self.d, self.eps)
             .reshape(&[b, s, self.hc, self.d]);
@@ -659,6 +700,14 @@ impl PleLayer {
         };
         let full = Array::concatenate(&[&state, &conv_in_x], 1);
         let full_len = full.dim(1);
+        if let Some(snap) = save_after_first {
+            if s >= 2 {
+                snap.ple_conv_state = Some(
+                    full.slice(&[0, full_len - 1 - n, 0], &[b, full_len - 1, self.hc * self.d])
+                        .contiguous(),
+                );
+            }
+        }
         cache.ple_conv_state = Some(
             full.slice(&[0, full_len - n, 0], &[b, full_len, self.hc * self.d])
                 .contiguous(),
@@ -740,7 +789,12 @@ impl GatedDeltaNet {
         })
     }
 
-    fn forward(&self, x: &Array, cache: &mut LinearCache) -> Array {
+    fn forward(
+        &self,
+        x: &Array,
+        cache: &mut LinearCache,
+        save_after_first: Option<&mut LinearCache>,
+    ) -> Array {
         let b = x.dim(0);
         let s = x.dim(1);
         let mixed_qkv = self.in_proj_qkv.forward(x);
@@ -755,6 +809,15 @@ impl GatedDeltaNet {
         };
         let conv_input = Array::concatenate(&[&conv_state, &mixed_qkv], 1);
         let ci_len = conv_input.dim(1);
+        let snap_conv = if save_after_first.is_some() && s == 2 {
+            Some(
+                conv_input
+                    .slice(&[0, ci_len - 1 - n_keep, 0], &[b, ci_len - 1, self.conv_dim])
+                    .contiguous(),
+            )
+        } else {
+            None
+        };
         cache.conv_state = Some(
             conv_input
                 .slice(&[0, ci_len - n_keep, 0], &[b, ci_len, self.conv_dim])
@@ -785,14 +848,39 @@ impl GatedDeltaNet {
         let g = a_exp.neg().mul(&sp).exp();
         let beta = b_proj.astype(Dtype::F32).sigmoid();
 
-        let (out, new_state) = Array::fast_gated_delta_update(
-            &q,
-            &k,
-            &v,
-            &g,
-            &beta,
-            cache.ssm_state.as_ref(),
-        );
+        let (out, new_state) = if let Some(snap) = save_after_first.filter(|_| s == 2) {
+            snap.conv_state = snap_conv;
+            let q0 = q.slice(&[0, 0, 0, 0], &[b, 1, self.n_k, self.dk]);
+            let k0 = k.slice(&[0, 0, 0, 0], &[b, 1, self.n_k, self.dk]);
+            let v0 = v.slice(&[0, 0, 0, 0], &[b, 1, self.n_v, self.dv]);
+            let g0 = g.slice(&[0, 0, 0], &[b, 1, self.n_v]);
+            let b0 = beta.slice(&[0, 0, 0], &[b, 1, self.n_v]);
+            let (out0, st1) = Array::fast_gated_delta_update(
+                &q0,
+                &k0,
+                &v0,
+                &g0,
+                &b0,
+                cache.ssm_state.as_ref(),
+            );
+            snap.ssm_state = Some(st1.clone());
+            let q1 = q.slice(&[0, 1, 0, 0], &[b, 2, self.n_k, self.dk]);
+            let k1 = k.slice(&[0, 1, 0, 0], &[b, 2, self.n_k, self.dk]);
+            let v1 = v.slice(&[0, 1, 0, 0], &[b, 2, self.n_v, self.dv]);
+            let g1 = g.slice(&[0, 1, 0], &[b, 2, self.n_v]);
+            let b1 = beta.slice(&[0, 1, 0], &[b, 2, self.n_v]);
+            let (out1, st2) = Array::fast_gated_delta_update(&q1, &k1, &v1, &g1, &b1, Some(&st1));
+            (Array::concatenate(&[&out0, &out1], 1), st2)
+        } else {
+            Array::fast_gated_delta_update(
+                &q,
+                &k,
+                &v,
+                &g,
+                &beta,
+                cache.ssm_state.as_ref(),
+            )
+        };
         cache.ssm_state = Some(new_state);
 
         // RMSNormGated
@@ -1002,10 +1090,16 @@ impl FullAttention {
         })
     }
 
-    fn forward(&self, x: &Array, cache: &mut AttentionCache) -> Array {
+    fn forward(
+        &self,
+        x: &Array,
+        cache: &mut AttentionCache,
+        mrope: Option<&(Array, Array)>,
+        rope_delta: i32,
+    ) -> Array {
         let b = x.dim(0);
         let s = x.dim(1);
-        let offset = cache.offset;
+        let offset = cache.offset + rope_delta;
 
         let qg = self
             .q_proj
@@ -1032,8 +1126,17 @@ impl FullAttention {
             .reshape(&[b, s, self.n_kv_heads, self.head_dim])
             .transpose(&[0, 2, 1, 3]);
 
-        let q = Array::fast_rope(&q, self.rotary_dim, false, self.rope_theta, 1.0, offset);
-        let k = Array::fast_rope(&k, self.rotary_dim, false, self.rope_theta, 1.0, offset);
+        let (q, k) = if let Some((cos, sin)) = mrope {
+            (
+                apply_mrope_rotary(&q, cos, sin, self.rotary_dim),
+                apply_mrope_rotary(&k, cos, sin, self.rotary_dim),
+            )
+        } else {
+            (
+                Array::fast_rope(&q, self.rotary_dim, false, self.rope_theta, 1.0, offset),
+                Array::fast_rope(&k, self.rotary_dim, false, self.rope_theta, 1.0, offset),
+            )
+        };
 
         let (k_all, v_all) = cache.update_kv(&k, &v);
         let kv_len = k_all.dim(2);
@@ -1178,12 +1281,143 @@ struct DecoderLayer {
     mlp: SparseMoeBlock,
 }
 
+struct MtpHead {
+    eps: f32,
+    hc: i32,
+    d: i32,
+    pre_fc_norm_embedding: Array,
+    pre_fc_norm_hidden: Array,
+    fc_embedding: Linear,
+    fc_hidden: Linear,
+    attn_hc: GatedResidual,
+    attn: FullAttention,
+    mlp_hc: GatedResidual,
+    mlp: SparseMoeBlock,
+    final_mixer: GatedResidual,
+}
+
+impl MtpHead {
+    fn load(
+        store: Arc<SafetensorsStore>,
+        qmap: &QuantMap,
+        cfg: &TextConfig,
+        initial_slots: usize,
+        fold_one: bool,
+    ) -> io::Result<Option<Self>> {
+        if !store.contains("mtp.fc_embedding.weight") {
+            return Ok(None);
+        }
+        let pre_fc_norm_embedding =
+            load_norm_weight(&store, "mtp.pre_fc_norm_embedding.weight", fold_one)?;
+        let pre_fc_norm_hidden =
+            load_norm_weight(&store, "mtp.pre_fc_norm_hidden.weight", fold_one)?;
+        let fc_embedding = Linear::load(&store, qmap, "mtp.fc_embedding")?;
+        let fc_hidden = Linear::load(&store, qmap, "mtp.fc_hidden")?;
+        let attn_hc = GatedResidual::load(
+            &store,
+            qmap,
+            "mtp.layers.0.attn_hyper_connection",
+            cfg,
+            true,
+            fold_one,
+        )?;
+        let attn = FullAttention::load(&store, qmap, "mtp.layers.0.self_attn", cfg, fold_one)?;
+        let mlp_hc = GatedResidual::load(
+            &store,
+            qmap,
+            "mtp.layers.0.mlp_hyper_connection",
+            cfg,
+            true,
+            fold_one,
+        )?;
+        let mlp = SparseMoeBlock::load(
+            Arc::clone(&store),
+            qmap,
+            "mtp.layers.0.mlp",
+            cfg,
+            initial_slots,
+        )?;
+        let final_mixer = GatedResidual::load(
+            &store,
+            qmap,
+            "mtp.hyper_connection_mixer",
+            cfg,
+            false,
+            fold_one,
+        )?;
+        Ok(Some(Self {
+            eps: cfg.rms_norm_eps,
+            hc: cfg.hc_count as i32,
+            d: cfg.hidden_size as i32,
+            pre_fc_norm_embedding,
+            pre_fc_norm_hidden,
+            fc_embedding,
+            fc_hidden,
+            attn_hc,
+            attn,
+            mlp_hc,
+            mlp,
+            final_mixer,
+        }))
+    }
+
+    fn forward(
+        &mut self,
+        h_main: &Array,
+        next_ids: &[i32],
+        embed_tokens: &Embedding,
+        lm_head: Option<&Linear>,
+        mtp_cache: &mut AttentionCache,
+        rope_delta: i32,
+    ) -> io::Result<Array> {
+        let s = next_ids.len() as i32;
+        let ids_arr = Array::from_i32_slice(next_ids, &[1, s]);
+        let emb = embed_tokens.forward(&ids_arr);
+        let e = self.fc_embedding.forward(&Array::fast_rms_norm(
+            &emb,
+            Some(&self.pre_fc_norm_embedding),
+            self.eps,
+        ));
+        let h_norm = grouped_rms_norm(h_main, &self.pre_fc_norm_hidden, self.d, self.eps)
+            .reshape(&[1, s, self.hc, self.d]);
+        let h_proj = self.fc_hidden.forward(&h_norm);
+        let mut h = h_proj
+            .add(&e.expand_dims(-2))
+            .reshape(&[1, s, self.hc * self.d]);
+
+        let (x_a, inj_a) = self.attn_hc.forward(&h);
+        let a_out = self.attn.forward(&x_a, mtp_cache, None, rope_delta);
+        h = inject_residual(&h, &a_out, inj_a.as_ref().unwrap());
+
+        let (x_m, inj_m) = self.mlp_hc.forward(&h);
+        let m_out = self.mlp.forward(&x_m)?;
+        h = inject_residual(&h, &m_out, inj_m.as_ref().unwrap());
+
+        let (mut out, _) = self.final_mixer.forward(&h);
+        if s > 1 {
+            out = out.slice(&[0, s - 1, 0], &[1, s, self.d]);
+        }
+        let logits = match lm_head {
+            Some(head) => head.forward(&out),
+            None => embed_tokens.as_linear(&out),
+        };
+        Ok(logits)
+    }
+}
+
 pub struct Qwen4Model {
     pub config: TextConfig,
+    pub vision_config: Option<VisionConfig>,
+    pub image_token_id: i32,
+    pub video_token_id: i32,
+    model_dir: PathBuf,
+    vision_tower: Option<Qwen4VisionTower>,
     embed_tokens: Embedding,
     layers: Vec<DecoderLayer>,
     final_mixer: GatedResidual,
     lm_head: Option<Linear>,
+    mtp: Option<MtpHead>,
+    pub last_hidden: Option<Array>,
     layer_is_full: Vec<bool>,
     current_expert_slots: usize,
     bytes_per_slot_all_layers: u64,
@@ -1309,17 +1543,59 @@ impl Qwen4Model {
             });
         }
 
+        let mtp = MtpHead::load(
+            Arc::clone(&store),
+            &qmap,
+            &cfg,
+            initial_expert_slots,
+            fold_one,
+        )?;
+        if let Some(ref m) = mtp {
+            bytes_per_slot_all_layers += m.mlp.experts.bytes_per_slot();
+        }
+
         let current_expert_slots = initial_expert_slots.clamp(1, cfg.num_experts);
         Ok(Self {
             config: cfg,
+            vision_config: file_cfg.vision_config,
+            image_token_id: file_cfg.image_token_id,
+            video_token_id: file_cfg.video_token_id,
+            model_dir: model_dir.to_path_buf(),
+            vision_tower: None,
             embed_tokens,
             layers,
             final_mixer,
             lm_head,
+            mtp,
+            last_hidden: None,
             layer_is_full,
             current_expert_slots,
             bytes_per_slot_all_layers,
         })
+    }
+
+    pub fn has_mtp(&self) -> bool {
+        self.mtp.is_some()
+    }
+
+    pub fn ensure_vision_tower(&mut self) -> io::Result<&Qwen4VisionTower> {
+        if self.vision_tower.is_none() {
+            let vcfg = self.vision_config.clone().ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::Unsupported,
+                    "Model does not define vision_config",
+                )
+            })?;
+            let tower = Qwen4VisionTower::load(&self.model_dir, &vcfg)?;
+            self.vision_tower = Some(tower);
+        }
+        Ok(self.vision_tower.as_ref().unwrap())
+    }
+
+    pub fn unload_vision_tower(&mut self) {
+        if self.vision_tower.take().is_some() {
+            crate::mlx::clear_cache();
+        }
     }
 
     pub fn make_cache(&self) -> ModelCache {
@@ -1346,6 +1622,9 @@ impl Qwen4Model {
                 crate::mlx::clear_cache();
             }
         }
+        if let Some(ref mut mtp) = self.mtp {
+            mtp.mlp.experts.resize(target)?;
+        }
         self.current_expert_slots = target;
         crate::mlx::clear_cache();
         Ok(())
@@ -1360,21 +1639,75 @@ impl Qwen4Model {
         cache: &mut ModelCache,
         compute_logits: bool,
     ) -> io::Result<Option<Array>> {
+        self.forward_multimodal(ids, None, None, cache, compute_logits)
+    }
+
+    /// Multimodal forward pass: optionally injects precomputed `visual_embeds` (`[N_vis, D]`)
+    /// at every `image_token_id` / `video_token_id` position and applies 3D interleaved M-RoPE
+    /// using `position_ids = (pos_t, pos_h, pos_w)`.
+    pub fn forward_multimodal(
+        &mut self,
+        ids: &[i32],
+        visual_embeds: Option<&Array>,
+        position_ids: Option<(&[i32], &[i32], &[i32])>,
+        cache: &mut ModelCache,
+        compute_logits: bool,
+    ) -> io::Result<Option<Array>> {
         let s = ids.len() as i32;
         let ids_arr = Array::from_i32_slice(ids, &[1, s]);
-        let h0 = self.embed_tokens.forward(&ids_arr);
+        let mut h0 = self.embed_tokens.forward(&ids_arr);
+        if let Some(vis) = visual_embeds {
+            let n_vis = vis.dim(0) as usize;
+            let d = self.config.hidden_size as i32;
+            let h0_2d = h0.reshape(&[s, d]);
+            let vis_cast = if vis.dtype() == h0_2d.dtype() {
+                vis.clone()
+            } else {
+                vis.astype(h0_2d.dtype())
+            };
+            let combined = Array::concatenate(&[&h0_2d, &vis_cast], 0);
+            let mut gather_idx = Vec::with_capacity(ids.len());
+            let mut vis_cursor = 0usize;
+            for (i, &tok) in ids.iter().enumerate() {
+                if (tok == self.image_token_id || tok == self.video_token_id) && vis_cursor < n_vis
+                {
+                    gather_idx.push(s + vis_cursor as i32);
+                    vis_cursor += 1;
+                } else {
+                    gather_idx.push(i as i32);
+                }
+            }
+            let idx_arr = Array::from_i32_slice(&gather_idx, &[s]);
+            h0 = combined.take(&idx_arr, 0).reshape(&[1, s, d]);
+        }
+
+        let mrope = position_ids.map(|(pt, ph, pw)| {
+            build_interleaved_mrope_cos_sin(
+                pt,
+                ph,
+                pw,
+                self.config.rotary_dim() as usize,
+                self.config.rope_parameters.rope_theta,
+                self.config.rope_parameters.mrope_section,
+                h0.dtype(),
+            )
+        });
+        let rope_delta = cache.rope_delta;
+
         let mut h = h0.tile(&[1, 1, self.config.hc_count as i32]);
 
         for (layer, lcache) in self.layers.iter_mut().zip(cache.layers.iter_mut()) {
             if let (Some(ple), LayerCache::Linear(lc)) = (&layer.ple, lcache.borrow_mut()) {
-                let ple_out = ple.forward(&h, ids, lc)?;
+                let ple_out = ple.forward(&h, ids, lc, None)?;
                 h = h.add(&ple_out);
             }
 
             let (x_attn, inject_attn) = layer.attn_hc.forward(&h);
             let attn_out = match (&layer.attn, lcache) {
-                (AttnBlock::Full(a), LayerCache::Full(c)) => a.forward(&x_attn, c),
-                (AttnBlock::Linear(a), LayerCache::Linear(c)) => a.forward(&x_attn, c),
+                (AttnBlock::Full(a), LayerCache::Full(c)) => {
+                    a.forward(&x_attn, c, mrope.as_ref(), rope_delta)
+                }
+                (AttnBlock::Linear(a), LayerCache::Linear(c)) => a.forward(&x_attn, c, None),
                 _ => unreachable!("layer/cache type mismatch"),
             };
             h = inject_residual(&h, &attn_out, inject_attn.as_ref().unwrap());
@@ -1389,6 +1722,13 @@ impl Qwen4Model {
             return Ok(None);
         }
 
+        let wide_d = (self.config.hc_count * self.config.hidden_size) as i32;
+        self.last_hidden = Some(if s > 1 {
+            h.slice(&[0, s - 1, 0], &[1, s, wide_d])
+        } else {
+            h.clone()
+        });
+
         let (mut out, _) = self.final_mixer.forward(&h);
         if s > 1 {
             out = out.slice(&[0, s - 1, 0], &[1, s, self.config.hidden_size as i32]);
@@ -1398,6 +1738,185 @@ impl Qwen4Model {
             None => self.embed_tokens.as_linear(&out),
         };
         Ok(Some(logits))
+    }
+
+    /// Run 1-layer MTP head on `(h_main, next_ids)` and return greedy draft token ID.
+    pub fn mtp_draft_next(
+        &mut self,
+        h_main: &Array,
+        next_ids: &[i32],
+        mtp_cache: &mut AttentionCache,
+        rope_delta: i32,
+    ) -> io::Result<i32> {
+        let Some(ref mut mtp) = self.mtp else {
+            return Err(io::Error::new(io::ErrorKind::Unsupported, "model has no MTP head"));
+        };
+        let logits = mtp.forward(
+            h_main,
+            next_ids,
+            &self.embed_tokens,
+            self.lm_head.as_ref(),
+            mtp_cache,
+            rope_delta,
+        )?;
+        let logits_1d = logits.reshape(&[self.config.vocab_size as i32]);
+        Ok(logits_1d.argmax(-1).item_i32())
+    }
+
+    /// Run 2-token speculative verification `[tok0, draft_tok]`, returning
+    /// `(logits_2: [1, 2, vocab], h_2: [1, 2, hc*d], rollback_snapshot)`.
+    /// If `draft_tok` is rejected, call `rollback_snapshot.apply(cache)` in O(1) with zero recompute.
+    pub fn forward_speculative_verify(
+        &mut self,
+        ids: &[i32; 2],
+        cache: &mut ModelCache,
+    ) -> io::Result<(Array, Array, SpecRollback)> {
+        let s = 2i32;
+        let ids_arr = Array::from_i32_slice(ids, &[1, s]);
+        let h0 = self.embed_tokens.forward(&ids_arr);
+        let rope_delta = cache.rope_delta;
+        let compress_ratio = self.config.indexer_compress_ratio as i32;
+
+        let mut linear_snaps: Vec<(usize, LinearCache)> = Vec::new();
+        let mut full_snaps: Vec<(usize, i32, i32)> = Vec::new();
+        let mut h = h0.tile(&[1, 1, self.config.hc_count as i32]);
+
+        for (li, (layer, lcache)) in self.layers.iter_mut().zip(cache.layers.iter_mut()).enumerate() {
+            match lcache {
+                LayerCache::Linear(lc) => {
+                    let mut snap = LinearCache::new();
+                    if let Some(ple) = &layer.ple {
+                        let ple_out = ple.forward(&h, ids, lc, Some(&mut snap))?;
+                        h = h.add(&ple_out);
+                    }
+                    let (x_attn, inject_attn) = layer.attn_hc.forward(&h);
+                    let attn_out = match &layer.attn {
+                        AttnBlock::Linear(a) => a.forward(&x_attn, lc, Some(&mut snap)),
+                        _ => unreachable!(),
+                    };
+                    h = inject_residual(&h, &attn_out, inject_attn.as_ref().unwrap());
+                    let (x_mlp, inject_mlp) = layer.mlp_hc.forward(&h);
+                    let mlp_out = layer.mlp.forward(&x_mlp)?;
+                    h = inject_residual(&h, &mlp_out, inject_mlp.as_ref().unwrap());
+                    linear_snaps.push((li, snap));
+                }
+                LayerCache::Full(fc) => {
+                    let prev_offset = fc.offset;
+                    let after_first_offset = prev_offset + 1;
+                    let after_first_idx = after_first_offset / compress_ratio.max(1);
+                    full_snaps.push((li, after_first_offset, after_first_idx));
+
+                    let (x_attn, inject_attn) = layer.attn_hc.forward(&h);
+                    let attn_out = match &layer.attn {
+                        AttnBlock::Full(a) => a.forward(&x_attn, fc, None, rope_delta),
+                        _ => unreachable!(),
+                    };
+                    h = inject_residual(&h, &attn_out, inject_attn.as_ref().unwrap());
+                    let (x_mlp, inject_mlp) = layer.mlp_hc.forward(&h);
+                    let mlp_out = layer.mlp.forward(&x_mlp)?;
+                    h = inject_residual(&h, &mlp_out, inject_mlp.as_ref().unwrap());
+                }
+            }
+        }
+
+        cache.tokens.extend_from_slice(ids);
+        let (out, _) = self.final_mixer.forward(&h);
+        let logits = match &self.lm_head {
+            Some(head) => head.forward(&out),
+            None => self.embed_tokens.as_linear(&out),
+        };
+        Ok((
+            logits,
+            h,
+            SpecRollback {
+                linear_snaps,
+                full_snaps,
+            },
+        ))
+    }
+}
+
+pub struct SpecRollback {
+    linear_snaps: Vec<(usize, LinearCache)>,
+    full_snaps: Vec<(usize, i32, i32)>,
+}
+
+impl SpecRollback {
+    pub fn apply(self, cache: &mut ModelCache) {
+        cache.tokens.pop();
+        for (li, snap) in self.linear_snaps {
+            cache.layers[li] = LayerCache::Linear(snap);
+        }
+        for (li, off, idx_off) in self.full_snaps {
+            if let LayerCache::Full(ref mut fc) = cache.layers[li] {
+                fc.offset = off;
+                fc.idx_offset = idx_off;
+            }
+        }
+    }
+}
+
+/// Precompute interleaved 3D M-RoPE `(cos, sin)` of shape `[1, 1, S, rotary_dim]`.
+fn build_interleaved_mrope_cos_sin(
+    pos_t: &[i32],
+    pos_h: &[i32],
+    pos_w: &[i32],
+    rotary_dim: usize,
+    theta: f32,
+    section: [usize; 3],
+    dtype: Dtype,
+) -> (Array, Array) {
+    let s = pos_t.len();
+    let half = rotary_dim / 2;
+    let inv_freq: Vec<f32> = (0..half)
+        .map(|k| 1.0f32 / theta.powf((2 * k) as f32 / rotary_dim as f32))
+        .collect();
+    // Qwen3-VL / Qwen4 interleaved axis assignment: T, H, W cycling up to section limits.
+    let h_limit = section[1] * 3;
+    let w_limit = section[2] * 3;
+    let mut cos_v = Vec::with_capacity(s * rotary_dim);
+    let mut sin_v = Vec::with_capacity(s * rotary_dim);
+    for i in 0..s {
+        let mut angles = Vec::with_capacity(half);
+        for k in 0..half {
+            let p = if k % 3 == 1 && k < h_limit {
+                pos_h[i]
+            } else if k % 3 == 2 && k < w_limit {
+                pos_w[i]
+            } else {
+                pos_t[i]
+            };
+            angles.push(p as f32 * inv_freq[k]);
+        }
+        for _ in 0..2 {
+            for &a in &angles {
+                cos_v.push(a.cos());
+                sin_v.push(a.sin());
+            }
+        }
+    }
+    let cos = Array::from_f32_slice(&cos_v, &[1, 1, s as i32, rotary_dim as i32]).astype(dtype);
+    let sin = Array::from_f32_slice(&sin_v, &[1, 1, s as i32, rotary_dim as i32]).astype(dtype);
+    (cos, sin)
+}
+
+/// Apply 3D M-RoPE `(cos, sin)` to the first `rotary_dim` channels of `x: [B, H, S, D]`.
+fn apply_mrope_rotary(x: &Array, cos: &Array, sin: &Array, rotary_dim: i32) -> Array {
+    let b = x.dim(0);
+    let h = x.dim(1);
+    let s = x.dim(2);
+    let d = x.dim(3);
+    let x_rot = x.slice(&[0, 0, 0, 0], &[b, h, s, rotary_dim]);
+    let half = rotary_dim / 2;
+    let x1 = x_rot.slice(&[0, 0, 0, 0], &[b, h, s, half]);
+    let x2 = x_rot.slice(&[0, 0, 0, half], &[b, h, s, rotary_dim]);
+    let rot_half = Array::concatenate(&[&x2.neg(), &x1], -1);
+    let rotated = x_rot.mul(cos).add(&rot_half.mul(sin));
+    if rotary_dim < d {
+        let x_pass = x.slice(&[0, 0, 0, rotary_dim], &[b, h, s, d]);
+        Array::concatenate(&[&rotated, &x_pass], -1)
+    } else {
+        rotated
     }
 }
 

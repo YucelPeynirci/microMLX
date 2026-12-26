@@ -206,6 +206,10 @@ extern "C" {
     ) -> *mut MlxArr;
 
     fn mlx_c_fast_rms_norm(x: *const MlxArr, weight: *const MlxArr, eps: f32) -> *mut MlxArr;
+    fn mlx_c_fast_layer_norm(x: *const MlxArr, weight: *const MlxArr, bias: *const MlxArr, eps: f32) -> *mut MlxArr;
+    fn mlx_c_cos(a: *const MlxArr) -> *mut MlxArr;
+    fn mlx_c_sin(a: *const MlxArr) -> *mut MlxArr;
+    fn mlx_c_tanh(a: *const MlxArr) -> *mut MlxArr;
     fn mlx_c_fast_rope(x: *const MlxArr, dims: c_int, traditional: c_int, base: f32, scale: f32, offset: c_int) -> *mut MlxArr;
     fn mlx_c_fast_sdpa(
         q: *const MlxArr,
@@ -597,9 +601,30 @@ impl Array {
         Self::from_raw(unsafe { mlx_c_conv1d(input.ptr, weight.ptr, stride, padding, dilation, groups) })
     }
 
+    pub fn cos(&self) -> Self { Self::from_raw(unsafe { mlx_c_cos(self.ptr) }) }
+    pub fn sin(&self) -> Self { Self::from_raw(unsafe { mlx_c_sin(self.ptr) }) }
+    pub fn tanh(&self) -> Self { Self::from_raw(unsafe { mlx_c_tanh(self.ptr) }) }
+    pub fn gelu_tanh(&self) -> Self {
+        // 0.5 * x * (1 + tanh(sqrt(2/pi) * (x + 0.044715 * x^3)))
+        let x3 = self.mul(self).mul(self);
+        let inner = self.add(&x3.mul_f32(0.044715)).mul_f32(0.7978845608);
+        self.mul(&inner.tanh().add_f32(1.0)).mul_f32(0.5)
+    }
+
     pub fn fast_rms_norm(x: &Array, weight: Option<&Array>, eps: f32) -> Self {
         Self::from_raw(unsafe {
             mlx_c_fast_rms_norm(x.ptr, weight.map_or(ptr::null(), |w| w.ptr), eps)
+        })
+    }
+
+    pub fn fast_layer_norm(x: &Array, weight: Option<&Array>, bias: Option<&Array>, eps: f32) -> Self {
+        Self::from_raw(unsafe {
+            mlx_c_fast_layer_norm(
+                x.ptr,
+                weight.map_or(ptr::null(), |w| w.ptr),
+                bias.map_or(ptr::null(), |b| b.ptr),
+                eps,
+            )
         })
     }
 

@@ -357,6 +357,16 @@ MlxArr* mlx_c_fast_rms_norm(const MlxArr* x, const MlxArr* weight, float eps) {
     return wrap(mx::fast::rms_norm(x->arr, w, eps));
 }
 
+MlxArr* mlx_c_fast_layer_norm(const MlxArr* x, const MlxArr* weight, const MlxArr* bias, float eps) {
+    std::optional<mx::array> w = weight ? std::optional<mx::array>(weight->arr) : std::nullopt;
+    std::optional<mx::array> b = bias ? std::optional<mx::array>(bias->arr) : std::nullopt;
+    return wrap(mx::fast::layer_norm(x->arr, w, b, eps));
+}
+
+MlxArr* mlx_c_cos(const MlxArr* a) { return wrap(mx::cos(a->arr)); }
+MlxArr* mlx_c_sin(const MlxArr* a) { return wrap(mx::sin(a->arr)); }
+MlxArr* mlx_c_tanh(const MlxArr* a) { return wrap(mx::tanh(a->arr)); }
+
 MlxArr* mlx_c_fast_rope(const MlxArr* x, int dims, int traditional, float base, float scale, int offset) {
     return wrap(mx::fast::rope(x->arr, dims, traditional != 0, base, scale, offset));
 }

@@ -156,6 +156,10 @@ MlxArr* mlx_c_conv1d(
     int groups);
 
 MlxArr* mlx_c_fast_rms_norm(const MlxArr* x, const MlxArr* weight, float eps);
+MlxArr* mlx_c_fast_layer_norm(const MlxArr* x, const MlxArr* weight, const MlxArr* bias, float eps);
+MlxArr* mlx_c_cos(const MlxArr* a);
+MlxArr* mlx_c_sin(const MlxArr* a);
+MlxArr* mlx_c_tanh(const MlxArr* a);
 MlxArr* mlx_c_fast_rope(const MlxArr* x, int dims, int traditional, float base, float scale, int offset);
 MlxArr* mlx_c_fast_sdpa(
     const MlxArr* q,

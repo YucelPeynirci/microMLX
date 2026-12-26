@@ -3,6 +3,7 @@
 
 use crate::generic::GenericModel;
 use crate::kv_cache::{ModelCache, PrefixCache};
+use crate::media;
 use crate::memory::{
     initial_expert_slots, target_expert_slots, MemoryMonitor, MemorySample, PressureLevel,
     ReliefAction, ReliefLadder, GIB, MIN_EXPERT_SLOTS,
@@ -10,8 +11,10 @@ use crate::memory::{
 use crate::mlx::{self, Array};
 use crate::qwen4::Qwen4Model;
 use crate::tokenizer::{
-    format_chat_prompt_for, parse_tool_calls_with_schema, ChatMessage, Tokenizer, ToolCallMsg,
+    compute_qwen4_mrope_positions, expand_multimodal_messages, format_chat_prompt_for,
+    parse_tool_calls_with_schema, ChatMessage, Tokenizer, ToolCallMsg,
 };
+use crate::vision::VisionMode;
 
 use axum::extract::State;
 use axum::http::{header, HeaderValue, StatusCode};
@@ -174,6 +177,29 @@ pub struct EngineConfig {
     pub ssd_max_gb: u64,
     pub pinned_expert_slots: Option<usize>,
     pub idle_unload_secs: u64,
+    pub vision_mode: VisionMode,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(untagged)]
+pub enum StopSequences {
+    Single(String),
+    Multiple(Vec<String>),
+}
+
+impl StopSequences {
+    pub fn into_vec(self) -> Vec<String> {
+        match self {
+            Self::Single(s) => {
+                if s.is_empty() {
+                    Vec::new()
+                } else {
+                    vec![s]
+                }
+            }
+            Self::Multiple(v) => v.into_iter().filter(|s| !s.is_empty()).collect(),
+        }
+    }
 }
 
 #[derive(Deserialize)]
@@ -191,6 +217,12 @@ pub struct ChatCompletionRequest {
     pub temperature: Option<f32>,
     #[serde(default)]
     pub top_p: Option<f32>,
+    #[serde(default)]
+    pub top_k: Option<usize>,
+    #[serde(default)]
+    pub stop: Option<StopSequences>,
+    #[serde(default)]
+    pub response_format: Option<serde_json::Value>,
     #[serde(default)]
     pub tools: Option<Vec<serde_json::Value>>,
     #[serde(default)]
@@ -356,14 +388,17 @@ pub(crate) fn sample_from_logits_slice(vals: &[f32], temperature: f32, top_p: f3
     probs[0].0 as i32
 }
 
-fn sample_token(logits_1d: &Array, temperature: f32, top_p: f32) -> i32 {
+fn sample_token(logits_1d: &Array, temperature: f32, top_p: f32, top_k: Option<usize>) -> i32 {
     if temperature <= 1e-4 {
         return logits_1d.argmax(-1).item_i32();
     }
     let vocab = logits_1d.dim(0);
     // Select top-K candidates on GPU via `argpartition` so we transfer ~512 bytes
     // instead of the full ~1 MB vocabulary logits tensor on every sampled token.
-    let k = 128i32.min(vocab);
+    let k = top_k
+        .filter(|&tk| tk > 0)
+        .map(|tk| (tk as i32).min(vocab))
+        .unwrap_or_else(|| 128i32.min(vocab));
     if vocab > k {
         let neg = logits_1d.neg();
         let top_idx = neg.argpartition(k - 1, 0).slice(&[0], &[k]);
@@ -376,6 +411,47 @@ fn sample_token(logits_1d: &Array, temperature: f32, top_p: f32) -> i32 {
     }
     let vals = logits_1d.to_vec_f32();
     sample_from_logits_slice(&vals, temperature, top_p, next_rand_unit_f32())
+}
+
+fn apply_response_format(messages: &[ChatMessage], rf: Option<&serde_json::Value>) -> Vec<ChatMessage> {
+    let Some(rf) = rf else {
+        return messages.to_vec();
+    };
+    let rf_type = rf.get("type").and_then(|v| v.as_str()).unwrap_or("");
+    let instruction = match rf_type {
+        "json_object" => "Respond with a single valid JSON object only, with no markdown fences or extra text.".to_string(),
+        "json_schema" => {
+            if let Some(schema) = rf.get("json_schema").and_then(|j| j.get("schema")) {
+                format!(
+                    "Respond with a single valid JSON value strictly conforming to this JSON Schema, with no markdown fences or extra text:\n{}",
+                    schema
+                )
+            } else {
+                "Respond with a single valid JSON value only, with no markdown fences or extra text.".to_string()
+            }
+        }
+        _ => return messages.to_vec(),
+    };
+    let mut out = messages.to_vec();
+    if let Some(first) = out.first_mut().filter(|m| m.role == "system") {
+        let existing = match &first.content {
+            serde_json::Value::String(s) => s.clone(),
+            other => other.to_string(),
+        };
+        first.content = serde_json::Value::String(format!("{existing}\n\n{instruction}"));
+    } else {
+        out.insert(
+            0,
+            ChatMessage {
+                role: "system".into(),
+                content: serde_json::Value::String(instruction),
+                tool_calls: None,
+                tool_call_id: None,
+                name: None,
+            },
+        );
+    }
+    out
 }
 
 fn flush_telemetry(path: Option<&PathBuf>, rec: &TelemetryRecord) {
@@ -439,6 +515,12 @@ impl EngineModel {
 
     fn supports_expert_offload(&self) -> bool {
         matches!(self, Self::Qwen4(_))
+    }
+
+    fn unload_vision_tower(&mut self) {
+        if let Self::Qwen4(m) = self {
+            m.unload_vision_tower();
+        }
     }
 
     fn current_expert_slots(&self) -> usize {
@@ -745,6 +827,7 @@ fn handle_job(
 
     // Admission check: refuse if Hard pressure persists after releasing non-active resources.
     if level == PressureLevel::Hard {
+        model.unload_vision_tower();
         mlx::clear_cache();
         prefix_cache.evict_ram();
         if model.supports_expert_offload()
@@ -785,8 +868,124 @@ fn handle_job(
 
     let enable_thinking = tokenizer.prompt_uses_think && should_enable_thinking(&job.req);
     let chat_format = tokenizer.chat_format(model.model_type());
+    let effective_messages = apply_response_format(&job.req.messages, job.req.response_format.as_ref());
+    let has_media = media::has_media_parts(&effective_messages);
+
+    let (
+        prompt_len,
+        cached_len,
+        recomputed_tokens,
+        mut cache,
+        last_logits,
+        prefill_ms,
+        should_persist_ssd,
+        should_persist_system_ssd,
+    ) = if has_media {
+        if cfg.vision_mode == VisionMode::Off {
+            let _ = job.tx.blocking_send(StreamItem::Error(
+                "image_input_unsupported: vision is disabled (--vision off)".into(),
+            ));
+            return;
+        }
+        let EngineModel::Qwen4(qwen) = model else {
+            let _ = job.tx.blocking_send(StreamItem::Error(
+                "image_input_unsupported: loaded model does not support vision".into(),
+            ));
+            return;
+        };
+        let Some(vcfg) = qwen.vision_config.clone() else {
+            let _ = job.tx.blocking_send(StreamItem::Error(
+                "image_input_unsupported: model has no vision_config".into(),
+            ));
+            return;
+        };
+        let items = media::extract_media_items(&job.req.messages);
+        let mut prepared = Vec::with_capacity(items.len());
+        for item in &items {
+            match media::prepare_media_item(
+                item,
+                vcfg.patch_size,
+                vcfg.temporal_patch_size,
+                vcfg.spatial_merge_size,
+            ) {
+                Ok(v) => prepared.push(v),
+                Err(e) => {
+                    let _ = job
+                        .tx
+                        .blocking_send(StreamItem::Error(format!("media decode error: {e}")));
+                    return;
+                }
+            }
+        }
+        let prefill_start = Instant::now();
+        let tower = match qwen.ensure_vision_tower() {
+            Ok(t) => t,
+            Err(e) => {
+                let _ = job
+                    .tx
+                    .blocking_send(StreamItem::Error(format!("vision tower load error: {e}")));
+                return;
+            }
+        };
+        let mut encoded_parts: Vec<Array> = Vec::with_capacity(prepared.len());
+        for v in &prepared {
+            encoded_parts.push(tower.encode(&v.patches_f32, v.grid_thw));
+        }
+        let vis_embeds = if encoded_parts.len() == 1 {
+            encoded_parts.pop().unwrap()
+        } else {
+            let refs: Vec<&Array> = encoded_parts.iter().collect();
+            Array::concatenate(&refs, 0)
+        };
+        let expanded_msgs =
+            expand_multimodal_messages(&effective_messages, &prepared, vcfg.spatial_merge_size);
+        let prompt_str = format_chat_prompt_for(
+            &expanded_msgs,
+            job.req.tools.as_deref(),
+            enable_thinking,
+            chat_format,
+            tokenizer.prompt_uses_think,
+            tokenizer.bos_token.as_deref(),
+        );
+        let prompt_tokens = tokenizer.encode(&prompt_str);
+        let prompt_len = prompt_tokens.len();
+        if prompt_len == 0 {
+            let _ = job
+                .tx
+                .blocking_send(StreamItem::Error("Empty prompt".into()));
+            return;
+        }
+        let (pos_t, pos_h, pos_w, rope_delta) = compute_qwen4_mrope_positions(
+            &prompt_tokens,
+            &prepared,
+            vcfg.spatial_merge_size,
+            qwen.image_token_id,
+            qwen.video_token_id,
+        );
+        let mut cache = qwen.make_cache();
+        let logits = match qwen.forward_multimodal(
+            &prompt_tokens,
+            Some(&vis_embeds),
+            Some((&pos_t, &pos_h, &pos_w)),
+            &mut cache,
+            true,
+        ) {
+            Ok(l) => l,
+            Err(e) => {
+                let _ = job
+                    .tx
+                    .blocking_send(StreamItem::Error(format!("multimodal prefill error: {e}")));
+                return;
+            }
+        };
+        cache.rope_delta = rope_delta;
+        cache.eval_all();
+        mlx::clear_cache();
+        let prefill_ms = prefill_start.elapsed().as_secs_f64() * 1000.0;
+        (prompt_len, 0usize, prompt_len, cache, logits, prefill_ms, false, false)
+    } else {
     let prompt_str = format_chat_prompt_for(
-        &job.req.messages,
+        &effective_messages,
         job.req.tools.as_deref(),
         enable_thinking,
         chat_format,
@@ -801,15 +1000,6 @@ fn handle_job(
             .blocking_send(StreamItem::Error("Empty prompt".into()));
         return;
     }
-
-    let max_new = job
-        .req
-        .max_completion_tokens
-        .or(job.req.max_tokens)
-        .unwrap_or(DEFAULT_MAX_NEW_TOKENS)
-        .min(model.max_position_embeddings().saturating_sub(prompt_len).max(1));
-    let temperature = job.req.temperature.unwrap_or(0.0);
-    let top_p = job.req.top_p.unwrap_or(1.0);
 
     // Reuse longest matching prefix from RAM/SSD cache.
     let mut cache = prefix_cache
@@ -990,6 +1180,34 @@ fn handle_job(
         }
         prefix_cache.insert_with_policy(snap, false);
     }
+    (
+        prompt_len,
+        cached_len,
+        recomputed_tokens,
+        cache,
+        last_logits,
+        prefill_ms,
+        should_persist_ssd,
+        should_persist_system_ssd,
+    )
+    };
+
+    let max_new = job
+        .req
+        .max_completion_tokens
+        .or(job.req.max_tokens)
+        .unwrap_or(DEFAULT_MAX_NEW_TOKENS)
+        .min(model.max_position_embeddings().saturating_sub(prompt_len).max(1));
+    let temperature = job.req.temperature.unwrap_or(0.0);
+    let top_p = job.req.top_p.unwrap_or(1.0);
+    let top_k = job.req.top_k;
+    let stop_seqs: Vec<String> = job
+        .req
+        .stop
+        .clone()
+        .map(StopSequences::into_vec)
+        .unwrap_or_default();
+    let mut ladder = ReliefLadder::new();
 
     // Decode loop.
     let mut logits = match last_logits {
@@ -1000,6 +1218,18 @@ fn handle_job(
                 .blocking_send(StreamItem::Error("no logits produced".into()));
             return;
         }
+    };
+
+    let use_mtp = temperature <= 1e-4
+        && max_new >= 4
+        && matches!(model, EngineModel::Qwen4(q) if q.has_mtp());
+    let mut mtp_cache = crate::kv_cache::AttentionCache::new();
+    let mut mtp_pending_h: Vec<Array> = Vec::new();
+    let mut mtp_pending_ids: Vec<i32> = Vec::new();
+    let mut pending_verified_tok: Option<i32> = None;
+    let mut last_h: Option<Array> = match model {
+        EngineModel::Qwen4(q) if use_mtp => q.last_hidden.take(),
+        _ => None,
     };
 
     let decode_start = Instant::now();
@@ -1023,8 +1253,13 @@ fn handle_job(
 
         // Single fused GPU evaluation: `logits` is still lazy from the previous
         // `model.forward()`, so `argmax` / top-K executes in the same eval roundtrip.
-        let logits_1d = logits.reshape(&[model.vocab_size() as i32]);
-        let mut next_id = sample_token(&logits_1d, temperature, top_p);
+        let came_from_pending = pending_verified_tok.is_some();
+        let mut next_id = if let Some(tok) = pending_verified_tok.take() {
+            tok
+        } else {
+            let logits_1d = logits.reshape(&[model.vocab_size() as i32]);
+            sample_token(&logits_1d, temperature, top_p, top_k)
+        };
         if next_id < 0 || tokenizer.is_eos(next_id as u32) {
             finish_reason = "stop".to_string();
             break;
@@ -1093,6 +1328,13 @@ fn handle_job(
                     }
                 }
             }
+            if !in_think && !stop_seqs.is_empty() {
+                if let Some(pos) = stop_seqs.iter().filter_map(|s| full_content.find(s)).min() {
+                    full_content.truncate(pos);
+                    finish_reason = "stop".to_string();
+                    break;
+                }
+            }
             // Break degenerate repetition loops outside `<think>` so a stuck
             // response or unclosed `<tool_call>` cannot stall until `max_new`.
             if !in_think
@@ -1139,10 +1381,73 @@ fn handle_job(
             }
         }
 
-        // Next decode step (kept lazy so `sample_token` fuses argmax/top-K into one eval).
+        if came_from_pending {
+            // `logits` already holds the verified logits for the next token after `draft`.
+            continue;
+        }
+
+        // Next decode step: use lossless 1-step MTP speculative decode for greedy Qwen4.
+        if use_mtp && completion_tokens + 1 < max_new {
+            if let (EngineModel::Qwen4(qwen), Some(h_cur)) = (&mut *model, last_h.take()) {
+                mtp_pending_h.push(h_cur);
+                mtp_pending_ids.push(next_id);
+                let h_in = if mtp_pending_h.len() == 1 {
+                    mtp_pending_h.pop().unwrap()
+                } else {
+                    let refs: Vec<&Array> = mtp_pending_h.iter().collect();
+                    let cat = Array::concatenate(&refs, 1);
+                    mtp_pending_h.clear();
+                    cat
+                };
+                let draft_res = qwen.mtp_draft_next(
+                    &h_in,
+                    &mtp_pending_ids,
+                    &mut mtp_cache,
+                    cache.rope_delta,
+                );
+                mtp_pending_ids.clear();
+                if let Ok(draft_id) = draft_res {
+                    match qwen.forward_speculative_verify(&[next_id, draft_id], &mut cache) {
+                        Ok((logits_2, h_2, rollback)) => {
+                            let vocab = qwen.config.vocab_size as i32;
+                            let wide_d = (qwen.config.hc_count * qwen.config.hidden_size) as i32;
+                            let l0 = logits_2.slice(&[0, 0, 0], &[1, 1, vocab]);
+                            let verified_tok = l0.reshape(&[vocab]).argmax(-1).item_i32();
+                            if verified_tok == draft_id {
+                                // ACCEPT: both `next_id` and `draft_id` verified in one pass!
+                                pending_verified_tok = Some(draft_id);
+                                logits = logits_2.slice(&[0, 1, 0], &[1, 2, vocab]);
+                                mtp_pending_h.push(h_2.slice(&[0, 0, 0], &[1, 1, wide_d]));
+                                mtp_pending_ids.push(draft_id);
+                                last_h = Some(h_2.slice(&[0, 1, 0], &[1, 2, wide_d]));
+                            } else {
+                                // REJECT: O(1) rollback, zero recompute, emit exact `verified_tok`.
+                                rollback.apply(&mut cache);
+                                logits = l0;
+                                last_h = Some(h_2.slice(&[0, 0, 0], &[1, 1, wide_d]));
+                            }
+                            continue;
+                        }
+                        Err(e) => {
+                            let _ = job
+                                .tx
+                                .blocking_send(StreamItem::Error(format!("decode error: {e}")));
+                            return;
+                        }
+                    }
+                }
+            }
+        }
+
+        // Standard single-token decode step (kept lazy so `sample_token` fuses argmax/top-K).
         match model.forward(&[next_id], &mut cache, true) {
             Ok(Some(l)) => {
                 logits = l;
+                if let EngineModel::Qwen4(q) = model {
+                    if use_mtp {
+                        last_h = q.last_hidden.take();
+                    }
+                }
             }
             Ok(None) => {
                 let _ = job
@@ -1282,8 +1587,9 @@ fn admit_generic_slot(
 
     let enable_thinking = tokenizer.prompt_uses_think && should_enable_thinking(&job.req);
     let chat_format = tokenizer.chat_format(&model.model_type);
+    let effective_messages = apply_response_format(&job.req.messages, job.req.response_format.as_ref());
     let prompt_str = format_chat_prompt_for(
-        &job.req.messages,
+        &effective_messages,
         job.req.tools.as_deref(),
         enable_thinking,
         chat_format,
@@ -1551,7 +1857,7 @@ fn handle_generic_batch(
         } else {
             active
                 .iter()
-                .map(|s| sample_token(&s.logits, s.temperature, s.top_p))
+                .map(|s| sample_token(&s.logits, s.temperature, s.top_p, None))
                 .collect()
         };
 
@@ -2081,6 +2387,9 @@ mod tests {
             max_completion_tokens: None,
             temperature: None,
             top_p: None,
+            top_k: None,
+            stop: None,
+            response_format: None,
             tools: None,
             reasoning_effort: Some("off".into()),
             enable_thinking: None,
@@ -2096,6 +2405,27 @@ mod tests {
         forced.enable_thinking = Some(true);
         forced.reasoning_effort = Some("off".into());
         assert!(should_enable_thinking(&forced));
+    }
+
+    #[test]
+    fn stop_sequences_and_response_format_work() {
+        let s1: StopSequences = serde_json::from_str(r#""END""#).unwrap();
+        assert_eq!(s1.into_vec(), vec!["END".to_string()]);
+        let s2: StopSequences = serde_json::from_str(r#"["A", "", "B"]"#).unwrap();
+        assert_eq!(s2.into_vec(), vec!["A".to_string(), "B".to_string()]);
+
+        let msgs = vec![ChatMessage {
+            role: "user".into(),
+            content: serde_json::json!("Give JSON"),
+            tool_calls: None,
+            tool_call_id: None,
+            name: None,
+        }];
+        let rf = serde_json::json!({"type": "json_object"});
+        let out = apply_response_format(&msgs, Some(&rf));
+        assert_eq!(out.len(), 2);
+        assert_eq!(out[0].role, "system");
+        assert!(out[0].content.as_str().unwrap().contains("valid JSON object"));
     }
 
     #[test]

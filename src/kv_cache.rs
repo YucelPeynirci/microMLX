@@ -229,6 +229,8 @@ pub enum LayerCache {
 pub struct ModelCache {
     pub layers: Vec<LayerCache>,
     pub tokens: Vec<i32>,
+    /// Offset delta for 1D decode RoPE after a 3D M-RoPE multimodal prefill (`max_3d_pos + 1 - seq_len`).
+    pub rope_delta: i32,
 }
 
 impl ModelCache {
@@ -246,6 +248,7 @@ impl ModelCache {
         Self {
             layers,
             tokens: Vec::new(),
+            rope_delta: 0,
         }
     }
 
@@ -266,6 +269,7 @@ impl ModelCache {
         Self {
             layers,
             tokens: self.tokens.clone(),
+            rope_delta: self.rope_delta,
         }
     }
 
@@ -628,7 +632,7 @@ fn read_ssd_file(path: &Path, prompt_tokens: &[i32]) -> io::Result<ModelCache> {
             }));
         }
     }
-    Ok(ModelCache { layers, tokens })
+    Ok(ModelCache { layers, tokens, rope_delta: 0 })
 }
 
 fn enforce_ssd_limit(dir: &Path, max_bytes: u64) {
